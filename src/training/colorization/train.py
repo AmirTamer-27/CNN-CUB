@@ -20,7 +20,7 @@ from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
 
 def train_one_epoch(model, loader, criterion, optimizer, device, color_space="rgb"):
     model.train()
-    total_mae = 0.0
+    total_loss = 0.0
     total_images = 0
 
     for batch in tqdm(loader, desc="Colorization training"):
@@ -35,18 +35,18 @@ def train_one_epoch(model, loader, criterion, optimizer, device, color_space="rg
 
         optimizer.zero_grad()
         prediction = model(encoder_input)
-        mae = criterion(prediction, target)
-        mae.backward()
+        loss = criterion(prediction, target)
+        loss.backward()
         optimizer.step()
 
         batch_size = target_rgb.size(0)
-        total_mae += mae.item() * batch_size
+        total_loss += loss.item() * batch_size
         total_images += batch_size
 
-    return total_mae / total_images
+    return total_loss / total_images
 
 
-def validate(model, loader, criterion, device, color_space="rgb"):
+def validate(model, loader, device, color_space="rgb"):
     model.eval()
     total_mae = 0.0
     total_images = 0
@@ -66,7 +66,7 @@ def validate(model, loader, criterion, device, color_space="rgb"):
             else:
                 grayscale = rgb_to_grayscale(target_rgb, num_output_channels=3)
                 predicted_rgb = model(grayscale)
-            mae = criterion(predicted_rgb, target_rgb)
+            mae = torch.mean(torch.abs(predicted_rgb - target_rgb))
 
             batch_size = target_rgb.size(0)
             total_mae += mae.item() * batch_size
@@ -84,7 +84,7 @@ def validate(model, loader, criterion, device, color_space="rgb"):
     else:
         validation_psnr = 10 * math.log10(1.0 / validation_mse)
 
-    return validation_mae, validation_psnr
+    return validation_mae, validation_mse, validation_psnr
 
 
 def save_colorization_weights(model, checkpoint_path):
@@ -118,6 +118,10 @@ def main():
     color_space = config.get("color_space", "rgb")
     if color_space not in ("rgb", "lab"):
         raise ValueError("color_space must be 'rgb' or 'lab'.")
+
+    loss_name = str(config.get("loss_function", "MAE")).upper()
+    if loss_name not in ("MAE", "MSE"):
+        raise ValueError("loss_function must be MAE or MSE.")
 
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
@@ -164,7 +168,7 @@ def main():
     )
 
     train_loader, validation_loader, _ = make_loaders(config)
-    criterion = nn.L1Loss()
+    criterion = nn.MSELoss() if loss_name == "MSE" else nn.L1Loss()
 
     decoder_parameters = []
     encoder_parameters = []
@@ -202,7 +206,9 @@ def main():
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     best_validation_mae = float("inf")
     best_validation_psnr = 0.0
-    early_stopping_best_mae = float("inf")
+    best_validation_loss = float("inf")
+    best_validation_mse = float("inf")
+    early_stopping_best_loss = float("inf")
     epochs_without_improvement = 0
     early_stopping_patience = config["early_stopping_patience"]
     early_stopping_min_delta = config["early_stopping_min_delta"]
@@ -224,48 +230,56 @@ def main():
             "decoder_learning_rate": decoder_learning_rate,
             "encoder_learning_rate": encoder_learning_rate,
             "weight_decay": config.get("weight_decay", 0.0),
-            "loss": "mae_normalized_ab" if color_space == "lab" else "mae",
+            "loss": f"{loss_name.lower()}_normalized_ab" if color_space == "lab" else loss_name.lower(),
             "color_space": color_space,
             "use_bounding_boxes": config["use_bounding_boxes"],
             "seed": config["seed"],
+            "early_stopping_metric": f"validation_{loss_name.lower()}",
             "early_stopping_patience": early_stopping_patience,
             "early_stopping_min_delta": early_stopping_min_delta,
         })
 
         for epoch in range(config["epochs"]):
-            train_mae = train_one_epoch(
+            train_loss = train_one_epoch(
                 model, train_loader, criterion, optimizer, device, color_space
             )
-            validation_mae, validation_psnr = validate(
-                model, validation_loader, criterion, device, color_space
+            validation_mae, validation_mse, validation_psnr = validate(
+                model, validation_loader, device, color_space
             )
+
+            validation_loss = validation_mse if loss_name == "MSE" else validation_mae
 
             print(
                 f"Epoch {epoch + 1}/{config['epochs']} | "
-                f"Train {'ab' if color_space == 'lab' else 'RGB'} MAE: {train_mae:.4f} | "
+                f"Train {'ab' if color_space == 'lab' else 'RGB'} {loss_name}: {train_loss:.4f} | "
                 f"Validation RGB MAE: {validation_mae:.4f} | "
+                f"Validation RGB MSE: {validation_mse:.6f} | "
                 f"Validation PSNR: {validation_psnr:.2f} dB"
             )
             mlflow.log_metrics(
                 {
-                    "train_ab_mae" if color_space == "lab" else "train_mae": train_mae,
+                    (f"train_ab_{loss_name.lower()}" if color_space == "lab"
+                     else f"train_{loss_name.lower()}"): train_loss,
                     "validation_mae": validation_mae,
+                    "validation_mse": validation_mse,
                     "validation_psnr": validation_psnr,
                 },
                 step=epoch + 1,
             )
 
-            if validation_mae < best_validation_mae:
-                best_validation_mae = validation_mae
+            if validation_loss < best_validation_loss:
+                best_validation_loss = validation_loss
                 save_colorization_weights(model, checkpoint_path)
                 print(f"Best colorization checkpoint saved: {checkpoint_path}")
 
+            best_validation_mae = min(best_validation_mae, validation_mae)
+            best_validation_mse = min(best_validation_mse, validation_mse)
             best_validation_psnr = max(best_validation_psnr, validation_psnr)
 
-            improvement = early_stopping_best_mae - validation_mae
+            improvement = early_stopping_best_loss - validation_loss
 
             if improvement > early_stopping_min_delta:
-                early_stopping_best_mae = validation_mae
+                early_stopping_best_loss = validation_loss
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement += 1
@@ -278,6 +292,8 @@ def main():
                     print("Early stopping triggered.")
                     break
 
+        mlflow.log_metric("best_validation_loss", best_validation_loss)
+        mlflow.log_metric("best_validation_mse", best_validation_mse)
         mlflow.log_metric("best_validation_mae", best_validation_mae)
         mlflow.log_metric("best_validation_psnr", best_validation_psnr)
         mlflow.log_artifact(str(checkpoint_path), artifact_path="checkpoints")

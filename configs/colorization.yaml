@@ -1,4 +1,5 @@
-run_name: colorization_unet_complete
+run_name: colorization_unet_MSE_frozen
+loss_function: MSE
 model: bird_cnn_delayed_pooling
 num_classes: 200
 dropout: 0.3
@@ -14,17 +15,12 @@ epochs: 80
 decoder_learning_rate: 0.001
 encoder_learning_rate: 0.00008
 weight_decay: 0.0001
-trainable_encoder_blocks:
-  - block1
-  - block2
-  - block3
-  - block4
-  - block5
-  - block6
-adapt_trainable_batch_norm: true
+trainable_encoder_blocks: []
+adapt_trainable_batch_norm: false
 checkpoint_path: outputs/checkpoints/colorization_model_best.pth
-early_stopping_patience: 5
-early_stopping_min_delta: 0.0005
+
+early_stopping_patience: 8
+early_stopping_min_delta: 0.0001
 
 use_bounding_boxes: true
 bbox_annotation_dir: src/data/CUB_200_2011
