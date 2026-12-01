@@ -1,4 +1,4 @@
-run_name: colorization_unet_MSE_blocks5_6
+run_name: colorization_unet_MSE_blocks4_5_6
 loss_function: MSE
 model: bird_cnn_delayed_pooling
 num_classes: 200
