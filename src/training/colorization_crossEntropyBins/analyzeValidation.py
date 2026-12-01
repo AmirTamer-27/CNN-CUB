@@ -11,12 +11,12 @@ import yaml
 from src.data.dataset import make_loaders
 from src.evaluation.test_evaluation import download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
-from src.models.colorization_lab_unet import BirdLabColorizationUNet
+from src.models.colorization_crossEntropyBins_unet import BirdLabColorizationUNet
 from src.training.colorization.analyzeValidation import (
     download_colorization_weights,
     save_comparison_grid,
 )
-from src.training.colorization_lab.colors import (
+from src.training.colorization_crossEntropyBins.colors import (
     prepare_batch,
     reconstruct_rgb,
     load_bins,
@@ -91,7 +91,7 @@ def main():
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument(
         "--output",
-        default="outputs/validation_analysis/colorization_lab_random_samples.png",
+        default="outputs/validation_analysis/colorization_crossEntropyBins_random_samples.png",
     )
     args = parser.parse_args()
     if args.samples <= 0:

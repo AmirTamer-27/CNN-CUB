@@ -1,4 +1,4 @@
-run_name: colorization_unet_lab_regression
+run_name: colorization_unet_lab_frozenEncoder
 color_space: lab
 model: bird_cnn_delayed_pooling
 num_classes: 200
@@ -16,13 +16,7 @@ decoder_learning_rate: 0.001
 encoder_learning_rate: 0.00008
 weight_decay: 0.0001
 trainable_encoder_blocks:
-  - block1
-  - block2
-  - block3
-  - block4
-  - block5
-  - block6
-adapt_trainable_batch_norm: true
+adapt_trainable_batch_norm: false
 checkpoint_path: outputs/checkpoints/colorization_lab_regression_model_best.pth
 early_stopping_patience: 5
 early_stopping_min_delta: 0.0005

@@ -1,4 +1,4 @@
-run_name: colorization_lab_bins_frozen_encoder
+run_name: colorization_crossEntropyBins_frozen_encoder
 model: bird_cnn_delayed_pooling
 num_classes: 200
 dropout: 0.3
@@ -17,7 +17,7 @@ weight_decay: 0.0001
 trainable_encoder_blocks: []
 adapt_trainable_batch_norm: false
 color_bins_path: src/data/pts_in_hull.npy
-checkpoint_path: outputs/checkpoints/colorization_lab_model_best.pth
+checkpoint_path: outputs/checkpoints/colorization_crossEntropyBins_model_best.pth
 early_stopping_patience: 5
 early_stopping_min_delta: 0.0005
 

@@ -13,8 +13,8 @@ import yaml
 from src.data.dataset import make_loaders
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
-from src.models.colorization_lab_unet import BirdLabColorizationUNet
-from src.training.colorization_lab.colors import (
+from src.models.colorization_crossEntropyBins_unet import BirdLabColorizationUNet
+from src.training.colorization_crossEntropyBins.colors import (
     BIN_URL,
     load_bins,
     prepare_batch,
