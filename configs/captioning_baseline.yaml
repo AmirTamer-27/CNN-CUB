@@ -1,0 +1,60 @@
+run_name: caption_scratch_lstm_baseline
+task: captioning
+
+# data
+train_dataset: Multimodal-Fatima/CUB_train
+test_dataset: Multimodal-Fatima/CUB_test
+validation_fraction: 0.2
+seed: 42
+dataloader_workers: 2
+
+# captions
+tokenizer: spacy            # spacy | regex
+remove_stop_words: false    # keep them: the references contain them and the metrics compare against the references
+min_word_frequency: 3       # rarer words (and typos) become <unk>
+max_caption_length: 30      # <sos> + words + <eos>
+
+# images
+image_size: 224
+resize_before_crop: 256
+augment: true
+horizontal_flip_probability: 0.5
+color_jitter_strength: 0.2
+
+# encoder
+encoder: bird_cnn_delayed_pooling
+num_classes: 200
+feature_size: 512
+encoder_dropout: 0.2
+encoder_dropout2d: 0.0
+encoder_trainable: true
+encoder_pretrained_imagenet: false
+# Warm start from a classification run. Leave both unset to train from scratch,
+# which on this dataset collapses to one caption for every image.
+encoder_weights: null       # local path to a .pth
+encoder_run_id: null        # or an MLflow run id from `python -m src.cli train`
+encoder_artifact_path: weights
+
+# decoder
+embedding_size: 256
+hidden_size: 512
+lstm_layers: 1
+decoder_dropout: 0.3
+
+# optimisation
+batch_size: 64
+epochs: 60
+optimizer: adam
+learning_rate: 0.0003
+weight_decay: 0.0
+grad_clip: 5.0
+lr_scheduler: none          # none | plateau | cosine | step
+
+# decoding and selection
+beam_size: 1                # 1 is greedy; 3-5 usually scores better
+select_metric: CIDEr        # BLEU-4 is badly inflated by CUB's templated references
+minimum_distinct_fraction: 0.10   # refuse to save a checkpoint that has collapsed
+
+# tracking
+mlflow_experiment: bird-captioning
+mlflow_tracking_uri: https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow

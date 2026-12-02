@@ -1,0 +1,185 @@
+"""Caption data: splits, the Dataset, and the DataLoaders.
+
+One row per image. Training samples a random one of the image's ten captions
+each time the row is drawn, which acts as caption-level augmentation and lets
+the model see all ten over many epochs. Validation and test always take the
+first caption so the teacher-forced loss is deterministic; all ten stay
+available as `references` for the generation metrics.
+
+The split is by IMAGE, never by (image, caption) pair. Splitting by pair would
+put the same photo in train and validation and leak.
+"""
+import io
+import random
+from functools import partial
+
+import torch
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
+
+from src.captioning.vocab import Vocabulary, make_tokenizer, split_captions
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
+
+def image_to_bytes(value):
+    """Hugging Face image columns arrive as {'bytes': ..., 'path': ...}."""
+    if isinstance(value, dict) and value.get("bytes") is not None:
+        return value["bytes"]
+    return value
+
+
+def build_transforms(config, training):
+    """Evaluation resizes only. Training optionally crops, flips and jitters."""
+    size = config["image_size"]
+    if not training or not config.get("augment", True):
+        return transforms.Compose([
+            transforms.Resize((size, size)),
+            transforms.ToTensor(),
+            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+        ])
+
+    steps = [transforms.Resize((config.get("resize_before_crop", int(size * 1.15)),) * 2),
+             transforms.RandomCrop(size)]
+    if config.get("horizontal_flip_probability", 0.5) > 0:
+        steps.append(transforms.RandomHorizontalFlip(config.get("horizontal_flip_probability", 0.5)))
+    jitter = config.get("color_jitter_strength", 0.0)
+    if jitter > 0:
+        steps.append(transforms.ColorJitter(jitter, jitter, jitter))
+    steps += [transforms.ToTensor(), transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)]
+    return transforms.Compose(steps)
+
+
+class CUBCaptionDataset(Dataset):
+    """Returns (image_tensor, caption_ids, row_index)."""
+
+    def __init__(self, frame, vocabulary, tokenize, image_transform,
+                 max_len=30, training=True):
+        self.frame = frame.reset_index(drop=True)
+        self.vocabulary = vocabulary
+        self.image_transform = image_transform
+        self.max_len = max_len
+        self.training = training
+
+        # Tokenize once at construction, not per epoch.
+        token_lists = [
+            [tokenize(caption) for caption in split_captions(description)]
+            for description in self.frame["description"]
+        ]
+        self.captions = [
+            [vocabulary.encode(tokens, max_len) for tokens in row]
+            for row in token_lists
+        ]
+        # Tokenized reference strings for BLEU / ROUGE-L / CIDEr.
+        self.references = [
+            [" ".join(tokens) for tokens in row] for row in token_lists
+        ]
+
+    def __len__(self):
+        return len(self.frame)
+
+    def __getitem__(self, index):
+        raw = self.frame.iloc[index]["image"]
+        image = Image.open(io.BytesIO(image_to_bytes(raw))).convert("RGB")
+        image = self.image_transform(image)
+        if self.training:
+            caption = random.choice(self.captions[index])
+        else:
+            caption = self.captions[index][0]
+        return image, torch.tensor(caption), index
+
+
+def collate_captions(batch, pad_id):
+    images, captions, indices = zip(*batch)
+    captions = torch.nn.utils.rnn.pad_sequence(
+        captions, batch_first=True, padding_value=pad_id,
+    )
+    return torch.stack(images), captions, torch.tensor(indices)
+
+
+def make_caption_loaders(config):
+    """Load CUB, split by image, build the vocabulary, return loaders.
+
+    Returns a dict with train/validation/test loaders and datasets, the
+    vocabulary, and the token counter for inspection.
+    """
+    from datasets import load_dataset
+
+    train_rows = load_dataset(config["train_dataset"], split="train").to_pandas()
+    test_rows = load_dataset(config["test_dataset"], split="test").to_pandas()
+
+    train_frame, validation_frame = train_test_split(
+        train_rows,
+        test_size=config["validation_fraction"],
+        stratify=train_rows["label"],
+        random_state=config["seed"],
+        shuffle=True,
+    )
+    frames = {
+        "train": train_frame.reset_index(drop=True),
+        "validation": validation_frame.reset_index(drop=True),
+        "test": test_rows.reset_index(drop=True),
+    }
+    for frame in frames.values():
+        frame["image"] = frame["image"].apply(image_to_bytes)
+
+    tokenize = make_tokenizer(
+        config.get("tokenizer", "spacy"),
+        config.get("remove_stop_words", False),
+    )
+    vocabulary, counter = Vocabulary.build(
+        frames["train"]["description"],
+        tokenize,
+        config.get("min_word_frequency", 3),
+    )
+
+    datasets = {
+        name: CUBCaptionDataset(
+            frames[name], vocabulary, tokenize,
+            build_transforms(config, training=(name == "train")),
+            max_len=config["max_caption_length"],
+            training=(name == "train"),
+        )
+        for name in frames
+    }
+
+    collate = partial(collate_captions, pad_id=vocabulary.pad_id)
+    workers = config.get("dataloader_workers", 2)
+    loaders = {
+        "train": DataLoader(
+            datasets["train"], batch_size=config["batch_size"], shuffle=True,
+            collate_fn=collate, num_workers=workers, pin_memory=True,
+            drop_last=True,
+        ),
+        "validation": DataLoader(
+            datasets["validation"], batch_size=config["batch_size"], shuffle=False,
+            collate_fn=collate, num_workers=workers, pin_memory=True,
+        ),
+        "test": DataLoader(
+            datasets["test"], batch_size=config["batch_size"], shuffle=False,
+            collate_fn=collate, num_workers=workers, pin_memory=True,
+        ),
+    }
+
+    unknown_rate = vocabulary.unknown_rate(
+        frames["validation"]["description"], tokenize,
+    )
+    print(
+        f"train {len(datasets['train'])} | "
+        f"validation {len(datasets['validation'])} | "
+        f"test {len(datasets['test'])} | "
+        f"vocabulary {len(vocabulary)} | "
+        f"validation <unk> rate {unknown_rate:.3%}"
+    )
+
+    return {
+        "loaders": loaders,
+        "datasets": datasets,
+        "vocabulary": vocabulary,
+        "tokenize": tokenize,
+        "token_counter": counter,
+        "unknown_rate": unknown_rate,
+    }

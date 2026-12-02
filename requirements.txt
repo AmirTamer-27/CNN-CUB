@@ -10,4 +10,6 @@ Pillow
 PyYAML
 tqdm
 mlflow
-kornia
+# Captioning task
+spacy
+pycocoevalcap

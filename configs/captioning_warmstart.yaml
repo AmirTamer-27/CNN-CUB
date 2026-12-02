@@ -1,0 +1,79 @@
+run_name: caption_warmstart_lstm
+task: captioning
+
+# Same as captioning_baseline.yaml, but the encoder starts from a trained
+# classifier instead of random weights.
+#
+# This is the change that matters most. A from-scratch encoder receives only the
+# indirect "did this help predict the next word" signal; the decoder learns the
+# caption prior first and then stops passing gradient back, so the encoder never
+# learns to see and every image gets the same caption.
+#
+# Before training, the CLI reads the warm-start run's own params from MLflow and:
+#   - refuses to start if that run's `model` differs from `encoder` below
+#     (nothing would load, and strict=False would hide it)
+#   - adopts that run's `image_size`, because the backbones are
+#     resolution-agnostic through global pooling, so a mismatch would silently
+#     feed the encoder images at a scale it never saw
+# Set encoder_align_image_size: false to keep the image_size written here.
+
+# data
+train_dataset: Multimodal-Fatima/CUB_train
+test_dataset: Multimodal-Fatima/CUB_test
+validation_fraction: 0.2
+seed: 42
+dataloader_workers: 2
+
+# captions
+tokenizer: spacy
+remove_stop_words: false
+min_word_frequency: 3
+max_caption_length: 30
+
+# images -- overridden to match the warm-start run unless
+# encoder_align_image_size is false
+image_size: 224
+resize_before_crop: 256
+encoder_align_image_size: true
+augment: true
+horizontal_flip_probability: 0.5
+color_jitter_strength: 0.2
+
+# encoder
+encoder: bird_cnn_delayed_pooling
+num_classes: 200
+feature_size: 512
+encoder_dropout: 0.2
+encoder_dropout2d: 0.0
+encoder_trainable: true
+encoder_pretrained_imagenet: false
+encoder_weights: null
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
+encoder_artifact_path: weights
+
+# decoder
+embedding_size: 256
+hidden_size: 512
+lstm_layers: 1
+decoder_dropout: 0.3
+
+# optimisation -- a warm-started encoder needs a gentler rate than the decoder,
+# so start lower overall and raise it once the captions stop being generic
+batch_size: 64
+epochs: 40
+optimizer: adam
+learning_rate: 0.0002
+weight_decay: 0.0
+grad_clip: 5.0
+lr_scheduler: cosine
+lr_cosine_t_max: 40
+lr_cosine_min_lr: 0.000001
+
+# decoding and selection
+beam_size: 3
+select_metric: CIDEr
+minimum_distinct_fraction: 0.10
+
+# tracking
+mlflow_experiment: bird-captioning
+mlflow_tracking_uri: https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow
