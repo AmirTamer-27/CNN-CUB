@@ -110,6 +110,61 @@ def flat_metrics(prefix, metrics):
     }
 
 
+def list_run_artifacts(run_id, path="", depth=0):
+    """Artifact paths in a run, one level deep per call. For error messages."""
+    from mlflow.tracking import MlflowClient
+
+    found = []
+    try:
+        for item in MlflowClient().list_artifacts(run_id, path):
+            found.append(item.path + ("/" if item.is_dir else ""))
+            if item.is_dir and depth < 1:
+                found.extend(list_run_artifacts(run_id, item.path, depth + 1))
+    except Exception:
+        pass
+    return found
+
+
+def download_run_checkpoint(run_id, artifact_path, label="weights"):
+    """Fetch a single .pth/.pt from a run, and say what exists when it is absent.
+
+    MLflow's own message for a missing path is just "please ensure that the path
+    is correct", which does not say which paths there are. A training run that
+    hit the diversity guard has no `weights/` at all -- only `weights_last/`.
+    """
+    print(f"Downloading {label} from MLflow run {run_id} (artifact path: {artifact_path})")
+    try:
+        local = mlflow.artifacts.download_artifacts(
+            run_id=run_id, artifact_path=artifact_path,
+            dst_path="outputs/downloaded_weights",
+        )
+    except Exception as error:
+        available = list_run_artifacts(run_id)
+        message = [f"Could not download '{artifact_path}' from run {run_id}: {error}"]
+        if available:
+            message.append("Artifacts actually in this run:")
+            message.extend(f"  {path}" for path in available)
+            if any(path.startswith("weights_last") for path in available) \
+                    and not any(path.startswith("weights/") for path in available):
+                message.append(
+                    "This run has only weights_last/, which means no checkpoint "
+                    "passed the diversity guard. Pass --artifact-path weights_last."
+                )
+        else:
+            message.append("This run has no artifacts at all.")
+        raise FileNotFoundError("\n".join(message)) from error
+
+    if os.path.isdir(local):
+        candidates = [name for name in os.listdir(local) if name.endswith((".pth", ".pt"))]
+        if len(candidates) != 1:
+            raise ValueError(
+                f"Expected exactly one checkpoint under {local}, found {candidates}. "
+                f"Point --artifact-path (or encoder_artifact_path) at the exact file."
+            )
+        local = os.path.join(local, candidates[0])
+    return local
+
+
 def align_with_classification_run(config):
     """Read the warm-start run's own params and make this run consistent with it.
 
@@ -169,22 +224,10 @@ def warm_start_encoder(model, config, device):
     run_id = config.get("encoder_run_id")
 
     if run_id and not weights_path:
-        print(f"Downloading encoder weights from MLflow run {run_id}")
-        local = mlflow.artifacts.download_artifacts(
-            run_id=run_id,
-            artifact_path=config.get("encoder_artifact_path", "weights"),
-            dst_path="outputs/downloaded_weights",
+        weights_path = download_run_checkpoint(
+            run_id, config.get("encoder_artifact_path", "weights"),
+            label="encoder weights",
         )
-        if os.path.isdir(local):
-            candidates = [name for name in os.listdir(local)
-                          if name.endswith((".pth", ".pt"))]
-            if len(candidates) != 1:
-                raise ValueError(
-                    f"Expected exactly one checkpoint under {local}, found {candidates}. "
-                    f"Set encoder_artifact_path to the exact file."
-                )
-            local = os.path.join(local, candidates[0])
-        weights_path = local
 
     if not weights_path:
         print("Encoder: random initialisation (no encoder_weights / encoder_run_id set)")
@@ -196,6 +239,35 @@ def warm_start_encoder(model, config, device):
     model.encoder.load_classifier_weights(state, strict=False)
     print(f"Encoder warm started from {weights_path}")
     return True
+
+
+#: Settings that must match the trained model, so they come from the checkpoint
+#: rather than from whatever YAML is being passed in now. image_size matters
+#: most: the backbones accept any resolution through global pooling, so a
+#: mismatch silently evaluates the model at a scale it never trained on.
+CHECKPOINT_BOUND_KEYS = (
+    "encoder", "feature_size", "embedding_size", "hidden_size", "lstm_layers",
+    "image_size", "resize_before_crop", "max_caption_length",
+    "min_word_frequency", "tokenizer", "remove_stop_words",
+    "validation_fraction", "seed", "num_classes",
+)
+
+
+def apply_checkpoint_config(config, checkpoint):
+    """Override config with the settings the checkpoint was trained under."""
+    stored = checkpoint.get("config", {})
+    if not stored:
+        print("Checkpoint carries no config; using the YAML as given.")
+        return config
+    changed = {}
+    for key in CHECKPOINT_BOUND_KEYS:
+        if key in stored and stored[key] != config.get(key):
+            changed[key] = (config.get(key), stored[key])
+        if key in stored:
+            config[key] = stored[key]
+    for key, (before, after) in changed.items():
+        print(f"  {key}: {before} -> {after} (from the checkpoint)")
+    return config
 
 
 def run_training(config):
@@ -309,26 +381,11 @@ def run_test(config, run_id, artifact_path=None):
     device = pick_device()
     configure_mlflow(config)
 
-    print(f"Downloading captioning weights from run {run_id}")
-    local = mlflow.artifacts.download_artifacts(
-        run_id=run_id, artifact_path=artifact_path or "weights",
-        dst_path="outputs/downloaded_weights",
+    local = download_run_checkpoint(
+        run_id, artifact_path or "weights", label="captioning weights",
     )
-    if os.path.isdir(local):
-        candidates = [name for name in os.listdir(local) if name.endswith((".pth", ".pt"))]
-        if len(candidates) != 1:
-            raise ValueError(f"Expected one checkpoint under {local}, found {candidates}")
-        local = os.path.join(local, candidates[0])
-
     checkpoint = torch.load(local, map_location="cpu")
-    stored_config = checkpoint.get("config", {})
-    # Settings that must match the trained model exactly.
-    for key in ("encoder", "feature_size", "embedding_size", "hidden_size",
-                "lstm_layers", "image_size", "max_caption_length",
-                "min_word_frequency", "tokenizer", "remove_stop_words",
-                "validation_fraction", "seed"):
-        if key in stored_config:
-            config[key] = stored_config[key]
+    config = apply_checkpoint_config(config, checkpoint)
 
     data = make_caption_loaders(config)
     vocabulary = data["vocabulary"]
@@ -379,10 +436,21 @@ def run_test(config, run_id, artifact_path=None):
 def run_diagnose(config, weights_path):
     set_seed(config["seed"])
     device = pick_device()
+
+    # Load the checkpoint FIRST: it decides image_size and the vocabulary
+    # settings, and the loaders have to be built with those.
+    checkpoint = torch.load(weights_path, map_location="cpu")
+    config = apply_checkpoint_config(config, checkpoint)
+
     data = make_caption_loaders(config)
     vocabulary = data["vocabulary"]
+    if "vocabulary" in checkpoint and list(checkpoint["vocabulary"]) != vocabulary.itos:
+        raise ValueError(
+            "Rebuilt vocabulary differs from the one in the checkpoint. "
+            "Check seed, validation_fraction, tokenizer and min_word_frequency."
+        )
+
     model = create_caption_model(config, vocabulary).to(device)
-    checkpoint = torch.load(weights_path, map_location="cpu")
     model.load_state_dict(checkpoint.get("model", checkpoint))
     image_dependence_check(
         model, data["loaders"]["validation"], vocabulary, device,
