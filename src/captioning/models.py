@@ -175,13 +175,14 @@ class CaptionModel(nn.Module):
         return self.decoder(self.encoder(images), caption_inputs)
 
     @torch.no_grad()
-    def generate(self, images=None, features=None, max_len=30, beam_size=1):
-        """Greedy (beam_size=1) decoding. Pass `features` to reuse the encoder."""
+    def generate(self, images=None, features=None, max_len=30):
+        """Greedy decoding: take the most likely word at each step.
+
+        Pass `features` to reuse an encoder forward that has already been done.
+        Decoding is batched, and each sequence stops at its own <eos>.
+        """
         if features is None:
             features = self.encoder(images)
-        if beam_size > 1:
-            return [self._beam_search(features[i:i + 1], max_len, beam_size)
-                    for i in range(features.size(0))]
 
         state = self.decoder.initial_state(features)
         batch = features.size(0)
@@ -206,38 +207,6 @@ class CaptionModel(nn.Module):
             if bool(finished.all()):
                 break
         return sequences
-
-    def _beam_search(self, features, max_len, beam_size):
-        """Beam search for one image. Scores are length-normalised log-probs."""
-        state = self.decoder.initial_state(features)
-        beams = [([], 0.0, state, False)]
-        for _ in range(max_len):
-            if all(done for _, _, _, done in beams):
-                break
-            candidates = []
-            for tokens, score, beam_state, done in beams:
-                if done:
-                    candidates.append((tokens, score, beam_state, True))
-                    continue
-                last = tokens[-1] if tokens else self.sos_id
-                token = torch.tensor([[last]], device=features.device)
-                step_input = torch.cat(
-                    [self.decoder.embedding(token), features.unsqueeze(1)], dim=-1,
-                )
-                output, next_state = self.decoder.lstm(step_input, beam_state)
-                logits = self.decoder.output(output[:, -1])
-                logits[:, self.banned_ids] = float("-inf")
-                log_probs = torch.log_softmax(logits, dim=-1)[0]
-                top = torch.topk(log_probs, beam_size)
-                for value, index in zip(top.values.tolist(), top.indices.tolist()):
-                    if index == self.eos_id:
-                        candidates.append((tokens, score + value, next_state, True))
-                    else:
-                        candidates.append((tokens + [index], score + value, next_state, False))
-            candidates.sort(key=lambda item: item[1] / max(len(item[0]), 1), reverse=True)
-            beams = candidates[:beam_size]
-        best = max(beams, key=lambda item: item[1] / max(len(item[0]), 1))
-        return best[0]
 
 
 def create_caption_model(config, vocabulary):

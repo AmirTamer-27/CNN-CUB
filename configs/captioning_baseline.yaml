@@ -1,5 +1,10 @@
-run_name: caption_scratch_lstm_baseline
+run_name: caption_baseline_scratch
 task: captioning
+
+# BASELINE: encoder trained from random weights.
+# Identical to captioning_warmstart.yaml except for encoder_run_id, so the two
+# runs isolate a single variable: whether the encoder starts from a trained
+# classifier. Plain Adam, no learning-rate schedule, greedy decoding.
 
 # data
 train_dataset: Multimodal-Fatima/CUB_train
@@ -9,9 +14,9 @@ seed: 42
 dataloader_workers: 2
 
 # captions
-tokenizer: spacy            # spacy | regex
-remove_stop_words: false    # keep them: the references contain them and the metrics compare against the references
-min_word_frequency: 3       # rarer words (and typos) become <unk>
+tokenizer: spacy
+remove_stop_words: false    # the references contain them and the metrics compare against the references
+min_word_frequency: 3       # rarer words and typos become <unk>
 max_caption_length: 30      # <sos> + words + <eos>
 
 # images
@@ -29,11 +34,10 @@ encoder_dropout: 0.2
 encoder_dropout2d: 0.0
 encoder_trainable: true
 encoder_pretrained_imagenet: false
-# Warm start from a classification run. Leave both unset to train from scratch,
-# which on this dataset collapses to one caption for every image.
-encoder_weights: null       # local path to a .pth
-encoder_run_id: null        # or an MLflow run id from `python -m src.cli train`
+encoder_weights: null
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf        # <- the only difference from captioning_warmstart.yaml
 encoder_artifact_path: weights
+encoder_align_image_size: true
 
 # decoder
 embedding_size: 256
@@ -43,16 +47,15 @@ decoder_dropout: 0.3
 
 # optimisation
 batch_size: 64
-epochs: 60
+epochs: 40
 optimizer: adam
 learning_rate: 0.0003
 weight_decay: 0.0
 grad_clip: 5.0
-lr_scheduler: none          # none | plateau | cosine | step
+lr_scheduler: none
 
-# decoding and selection
-beam_size: 1                # 1 is greedy; 3-5 usually scores better
-select_metric: CIDEr        # BLEU-4 is badly inflated by CUB's templated references
+# checkpoint selection
+select_metric: CIDEr              # BLEU-4 is badly inflated by CUB's templated references
 minimum_distinct_fraction: 0.10   # refuse to save a checkpoint that has collapsed
 
 # tracking

@@ -403,7 +403,6 @@ def run_test(config, run_id, artifact_path=None):
         model, data["loaders"]["test"], data["datasets"]["test"], criterion,
         device, vocabulary,
         max_len=config["max_caption_length"],
-        beam_size=config.get("beam_size", 1),
         description="Test",
     )
 

@@ -83,6 +83,8 @@ All three compare one generated caption against that image's ten references.
   references. Rare, image-specific phrases count; boilerplate earns almost
   nothing.
 
+Captions are produced by greedy decoding: the most likely word at each step.
+
 CUB references are heavily templated ("this bird has wings that are brown and
 has a long bill"). A single constant caption therefore reaches BLEU-4 near 0.6
 and ROUGE-L above 0.7 — higher than published COCO state of the art — while

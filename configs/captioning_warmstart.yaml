@@ -1,20 +1,19 @@
-run_name: caption_warmstart_lstm
+run_name: caption_warmstart
 task: captioning
 
-# Same as captioning_baseline.yaml, but the encoder starts from a trained
-# classifier instead of random weights.
+# WARM START: the encoder begins from a trained CUB classifier.
+# Identical to captioning_baseline.yaml except for encoder_run_id, so the two
+# runs isolate a single variable.
 #
-# This is the change that matters most. A from-scratch encoder receives only the
-# indirect "did this help predict the next word" signal; the decoder learns the
-# caption prior first and then stops passing gradient back, so the encoder never
-# learns to see and every image gets the same caption.
+# This is the change that matters most on this dataset. A from-scratch encoder
+# receives only the indirect "did this help predict the next word" signal; the
+# decoder learns the caption prior first and then stops passing gradient back,
+# so the encoder never learns to see and every image gets the same caption.
 #
-# Before training, the CLI reads the warm-start run's own params from MLflow and:
-#   - refuses to start if that run's `model` differs from `encoder` below
-#     (nothing would load, and strict=False would hide it)
-#   - adopts that run's `image_size`, because the backbones are
-#     resolution-agnostic through global pooling, so a mismatch would silently
-#     feed the encoder images at a scale it never saw
+# Before the DataLoaders are built, the CLI reads this run's params from MLflow,
+# refuses to start if its `model` differs from `encoder` below, and adopts its
+# `image_size` (the backbones accept any resolution through global pooling, so a
+# mismatch would not raise, it would just feed the encoder an unfamiliar scale).
 # Set encoder_align_image_size: false to keep the image_size written here.
 
 # data
@@ -30,11 +29,9 @@ remove_stop_words: false
 min_word_frequency: 3
 max_caption_length: 30
 
-# images -- overridden to match the warm-start run unless
-# encoder_align_image_size is false
+# images -- image_size is replaced by the warm-start run's value
 image_size: 224
 resize_before_crop: 256
-encoder_align_image_size: true
 augment: true
 horizontal_flip_probability: 0.5
 color_jitter_strength: 0.2
@@ -50,6 +47,7 @@ encoder_pretrained_imagenet: false
 encoder_weights: null
 encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
 encoder_artifact_path: weights
+encoder_align_image_size: true
 
 # decoder
 embedding_size: 256
@@ -57,20 +55,16 @@ hidden_size: 512
 lstm_layers: 1
 decoder_dropout: 0.3
 
-# optimisation -- a warm-started encoder needs a gentler rate than the decoder,
-# so start lower overall and raise it once the captions stop being generic
+# optimisation
 batch_size: 64
 epochs: 40
 optimizer: adam
-learning_rate: 0.0002
+learning_rate: 0.0003
 weight_decay: 0.0
 grad_clip: 5.0
-lr_scheduler: cosine
-lr_cosine_t_max: 40
-lr_cosine_min_lr: 0.000001
+lr_scheduler: none
 
-# decoding and selection
-beam_size: 3
+# checkpoint selection
 select_metric: CIDEr
 minimum_distinct_fraction: 0.10
 
