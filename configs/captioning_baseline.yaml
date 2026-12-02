@@ -1,10 +1,21 @@
-run_name: caption_baseline_scratch
+run_name: caption_baseline
 task: captioning
 
-# BASELINE: encoder trained from random weights.
-# Identical to captioning_warmstart.yaml except for encoder_run_id, so the two
-# runs isolate a single variable: whether the encoder starts from a trained
-# classifier. Plain Adam, no learning-rate schedule, greedy decoding.
+# BASELINE: fixed, frozen encoder; only the decoder trains.
+#
+# The encoder is loaded from classification run 6e6ca9d5... and held frozen, so
+# every run shares exactly the same image features and differences between runs
+# come from the decoder alone. Freezing also removes the failure mode that sank
+# the from-scratch runs: with a trainable encoder the decoder learns the caption
+# prior first, then stops passing useful gradient back, and the encoder never
+# learns to see.
+#
+# `encoder_trainable: false` freezes the convolutional backbone and holds its
+# BatchNorm statistics still. The new `projection` + `norm` layers on top stay
+# trainable -- they have to learn to map classifier features into the decoder's
+# space -- which leaves about 3.4M trainable parameters instead of 8.2M.
+#
+# To fine-tune the encoder as well, use configs/captioning_finetune.yaml.
 
 # data
 train_dataset: Multimodal-Fatima/CUB_train
@@ -19,27 +30,27 @@ remove_stop_words: false    # the references contain them and the metrics compar
 min_word_frequency: 3       # rarer words and typos become <unk>
 max_caption_length: 30      # <sos> + words + <eos>
 
-# images
+# images -- image_size is replaced by the encoder run's value
 image_size: 224
 resize_before_crop: 256
 augment: true
 horizontal_flip_probability: 0.5
 color_jitter_strength: 0.2
 
-# encoder
+# encoder -- fixed for every run
 encoder: bird_cnn_delayed_pooling
 num_classes: 200
 feature_size: 512
 encoder_dropout: 0.2
 encoder_dropout2d: 0.0
-encoder_trainable: true
+encoder_trainable: false
 encoder_pretrained_imagenet: false
 encoder_weights: null
-encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf        # <- the only difference from captioning_warmstart.yaml
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
 encoder_artifact_path: weights
 encoder_align_image_size: true
 
-# decoder
+# decoder -- the part being trained
 embedding_size: 256
 hidden_size: 512
 lstm_layers: 1

@@ -1,20 +1,14 @@
-run_name: caption_warmstart
+run_name: caption_finetune_encoder
 task: captioning
 
-# WARM START: the encoder begins from a trained CUB classifier.
-# Identical to captioning_baseline.yaml except for encoder_run_id, so the two
-# runs isolate a single variable.
+# VARIANT: same encoder weights, but unfrozen so the caption loss can adjust them.
+# Identical to captioning_baseline.yaml except encoder_trainable, so comparing
+# the two isolates one variable: whether fine-tuning the encoder helps.
 #
-# This is the change that matters most on this dataset. A from-scratch encoder
-# receives only the indirect "did this help predict the next word" signal; the
-# decoder learns the caption prior first and then stops passing gradient back,
-# so the encoder never learns to see and every image gets the same caption.
-#
-# Before the DataLoaders are built, the CLI reads this run's params from MLflow,
-# refuses to start if its `model` differs from `encoder` below, and adopts its
-# `image_size` (the backbones accept any resolution through global pooling, so a
-# mismatch would not raise, it would just feed the encoder an unfamiliar scale).
-# Set encoder_align_image_size: false to keep the image_size written here.
+# Run the frozen baseline first. Fine-tuning is the riskier option: the caption
+# loss is a weak, indirect signal for vision, so it can degrade features that a
+# 120-epoch classification run produced. If it does help, expect it to need a
+# lower learning rate than the decoder-only run.
 
 # data
 train_dataset: Multimodal-Fatima/CUB_train
@@ -29,7 +23,7 @@ remove_stop_words: false
 min_word_frequency: 3
 max_caption_length: 30
 
-# images -- image_size is replaced by the warm-start run's value
+# images -- image_size is replaced by the encoder run's value
 image_size: 224
 resize_before_crop: 256
 augment: true
@@ -42,7 +36,7 @@ num_classes: 200
 feature_size: 512
 encoder_dropout: 0.2
 encoder_dropout2d: 0.0
-encoder_trainable: true
+encoder_trainable: true     # <- the only difference from captioning_baseline.yaml
 encoder_pretrained_imagenet: false
 encoder_weights: null
 encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf

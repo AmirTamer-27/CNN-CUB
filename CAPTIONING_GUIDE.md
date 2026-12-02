@@ -8,8 +8,8 @@ and the same MLflow server.
 
 | Location | Purpose |
 | --- | --- |
-| `configs/captioning_baseline.yaml` | Experiment settings for a from-scratch encoder. |
-| `configs/captioning_warmstart.yaml` | Same model, encoder started from a classification run. |
+| `configs/captioning_baseline.yaml` | Standard settings: fixed encoder, frozen; decoder only. |
+| `configs/captioning_finetune.yaml` | Same, but the encoder is unfrozen and fine-tuned. |
 | `src/captioning/cli.py` | Starting point: reads settings, runs training, test or diagnostics. |
 | `src/captioning/dataset.py` | Loads CUB, splits by image, builds the vocabulary and DataLoaders. |
 | `src/captioning/vocab.py` | Tokenizer and the word index, counted on training captions only. |
@@ -126,12 +126,20 @@ with gradient arriving only through a captioning loss, does not get off the
 ground. Worse, once the decoder has learned the caption prior it stops passing
 useful gradient back, so the encoder never recovers. More epochs do not help.
 
-`configs/captioning_warmstart.yaml` is already pointed at run
-`6e6ca9d5dfd24a8399a690aa31c0dbdf`:
+Both configs are already pointed at run `6e6ca9d5dfd24a8399a690aa31c0dbdf`,
+and the baseline freezes it:
 
-```bash
-python -m src.captioning.cli train --config configs/captioning_warmstart.yaml
+```yaml
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
+encoder_trainable: false
 ```
+
+`encoder_trainable: false` stops gradient at the convolutional backbone and
+holds its BatchNorm statistics still, so the features are identical in every
+run. The `projection` and `norm` layers above it stay trainable, because they
+have to learn to map classifier features into the decoder's space: roughly 3.4M
+trainable parameters instead of 8.2M. `configs/captioning_finetune.yaml` is the
+same file with `encoder_trainable: true`, for testing whether fine-tuning helps.
 
 Before building the DataLoaders the CLI reads that run's own params from MLflow
 and prints them, then:
