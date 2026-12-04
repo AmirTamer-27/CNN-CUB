@@ -1,0 +1,81 @@
+run_name: caption_linear_head
+task: captioning
+
+# EXPERIMENT: replace the encoder's global average pooling with a Linear layer
+# over the (reduced) spatial feature map.
+#
+# Identical to captioning_baseline.yaml except encoder_head and
+# encoder_spatial_size, so the comparison isolates how the image reaches the
+# decoder. The convolutional backbone is the same frozen checkpoint.
+#
+# Why: with global average pooling the decoder receives one 512-vector in which
+# every spatial position has been averaged together. Average colour survives
+# that; position does not. The baseline's captions reflect exactly this -- five
+# sentences cover 70% of the test set and they differ only on gross colour
+# ("white belly", "yellow belly", "black crown"). A Linear layer over the
+# flattened map can instead learn that the top-centre region predicts crown
+# words and the lower region predicts belly words.
+#
+# encoder_spatial_size reduces the map to N x N before flattening, which
+# controls the head's size. At image_size 320 the map is 512 x 10 x 10:
+#   3  ->  4,608 inputs ->  2.36M head parameters   (default)
+#   5  -> 12,800 inputs ->  6.55M
+#   0  -> 51,200 inputs -> 26.2M   (no reduction; will overfit 4,795 images)
+
+# data
+train_dataset: Multimodal-Fatima/CUB_train
+test_dataset: Multimodal-Fatima/CUB_test
+validation_fraction: 0.2
+seed: 42
+dataloader_workers: 2
+
+# captions
+tokenizer: spacy
+remove_stop_words: false
+min_word_frequency: 3
+max_caption_length: 30
+
+# images -- image_size is replaced by the encoder run's value
+image_size: 224
+resize_before_crop: 256
+augment: true
+horizontal_flip_probability: 0.5
+color_jitter_strength: 0.2
+
+# encoder -- same frozen checkpoint as the baseline
+encoder: bird_cnn_delayed_pooling
+num_classes: 200
+feature_size: 512
+encoder_dropout: 0.2
+encoder_dropout2d: 0.0
+encoder_trainable: false
+encoder_pretrained_imagenet: false
+encoder_weights: null
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
+encoder_artifact_path: weights
+encoder_align_image_size: true
+encoder_head: linear        # <- differs from captioning_baseline.yaml (gap)
+encoder_spatial_size: 3     # <- N x N before flattening; 0 keeps the full map
+
+# decoder
+embedding_size: 256
+hidden_size: 512
+lstm_layers: 1
+decoder_dropout: 0.3
+
+# optimisation
+batch_size: 64
+epochs: 40
+optimizer: adam
+learning_rate: 0.0003
+weight_decay: 0.0
+grad_clip: 5.0
+lr_scheduler: none
+
+# checkpoint selection
+select_metric: CIDEr
+minimum_distinct_fraction: 0.10
+
+# tracking
+mlflow_experiment: bird-captioning
+mlflow_tracking_uri: https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow

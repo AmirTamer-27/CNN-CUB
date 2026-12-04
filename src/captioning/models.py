@@ -41,9 +41,11 @@ class CaptionEncoder(nn.Module):
 
     def __init__(self, backbone="bird_cnn_delayed_pooling", feature_size=512,
                  dropout=0.2, dropout2d=0.0, num_classes=200,
-                 trainable=True, pretrained_imagenet=False):
+                 trainable=True, pretrained_imagenet=False,
+                 head="gap", spatial_size=3, image_size=224):
         super().__init__()
         self.backbone_name = backbone
+        self.head = head
 
         if backbone in SCRATCH_BACKBONES:
             builder = SCRATCH_BACKBONES[backbone]
@@ -74,8 +76,59 @@ class CaptionEncoder(nn.Module):
                 parameter.requires_grad = False
 
         self.dropout = nn.Dropout(p=dropout)
-        self.projection = nn.Linear(channels, feature_size)
         self.norm = nn.BatchNorm1d(feature_size)
+
+        if head == "gap":
+            # The backbone's own global average pooling is kept: one 512-vector
+            # per image, every spatial position averaged together.
+            self.reduce = nn.Identity()
+            self.projection = nn.Linear(channels, feature_size)
+        elif head == "linear":
+            # Keep the spatial map instead of averaging it, then let a single
+            # Linear layer learn how to combine the positions.
+            self._strip_backbone_pooling()
+            map_channels, height, width = self._probe_feature_map(image_size)
+            if spatial_size and spatial_size < min(height, width):
+                self.reduce = nn.AdaptiveAvgPool2d(spatial_size)
+                height = width = spatial_size
+            else:
+                self.reduce = nn.Identity()
+            self.spatial_shape = (map_channels, height, width)
+            self.projection = nn.Linear(map_channels * height * width, feature_size)
+        else:
+            raise ValueError(f"Unknown encoder head: {head} (expected 'gap' or 'linear')")
+
+    def _strip_backbone_pooling(self):
+        """Make the backbone return its spatial map rather than a pooled vector.
+
+        The project's backbones end in global_pool -> dropout -> flatten -> fc.
+        Replacing global_pool and flatten with Identity leaves the [B, C, H, W]
+        map intact and changes no weights, so a classification checkpoint still
+        loads exactly as before.
+        """
+        missing = [name for name in ("global_pool", "flatten")
+                   if not hasattr(self.backbone, name)]
+        if missing:
+            raise ValueError(
+                f"head='linear' needs a backbone with {missing} to bypass; "
+                f"{self.backbone_name} does not expose them."
+            )
+        self.backbone.global_pool = nn.Identity()
+        self.backbone.flatten = nn.Identity()
+
+    @torch.no_grad()
+    def _probe_feature_map(self, image_size):
+        """Run one dummy image to learn the feature map's shape at this resolution."""
+        was_training = self.backbone.training
+        self.backbone.eval()
+        output = self.backbone(torch.zeros(1, 3, image_size, image_size))
+        self.backbone.train(was_training)
+        if output.dim() != 4:
+            raise ValueError(
+                f"Expected a [B, C, H, W] feature map from {self.backbone_name}, "
+                f"got shape {tuple(output.shape)}."
+            )
+        return output.shape[1], output.shape[2], output.shape[3]
 
     def load_classifier_weights(self, state_dict, strict=False):
         """Warm start from a classification checkpoint written by src/cli.py.
@@ -119,8 +172,9 @@ class CaptionEncoder(nn.Module):
             self.backbone.eval()  # hold the BatchNorm statistics still
         with torch.set_grad_enabled(self.trainable and torch.is_grad_enabled()):
             features = self.backbone(images)
-            if features.dim() > 2:
-                features = features.flatten(1)
+        features = self.reduce(features)
+        if features.dim() > 2:
+            features = features.flatten(1)
         return self.norm(self.projection(self.dropout(features)))
 
 
@@ -219,6 +273,9 @@ def create_caption_model(config, vocabulary):
         num_classes=config.get("num_classes", 200),
         trainable=config.get("encoder_trainable", True),
         pretrained_imagenet=config.get("encoder_pretrained_imagenet", False),
+        head=config.get("encoder_head", "gap"),
+        spatial_size=config.get("encoder_spatial_size", 3),
+        image_size=config.get("image_size", 224),
     )
     decoder = LSTMDecoder(
         vocabulary_size=len(vocabulary),

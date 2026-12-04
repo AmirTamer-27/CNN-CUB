@@ -49,6 +49,8 @@ encoder_weights: null
 encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
 encoder_artifact_path: weights
 encoder_align_image_size: true
+encoder_head: gap            # gap = global average pooling; see captioning_linear_head.yaml
+encoder_spatial_size: 3
 
 # decoder -- the part being trained
 embedding_size: 256
