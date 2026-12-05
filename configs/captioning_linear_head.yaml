@@ -35,9 +35,11 @@ remove_stop_words: false
 min_word_frequency: 3
 max_caption_length: 30
 
-# images -- image_size is replaced by the encoder run's value
-image_size: 224
-resize_before_crop: 256
+# images -- 320 to match the frozen encoder's classification run.
+# encoder_align_image_size below still checks this against that run and
+# corrects it if they ever diverge; at 320 it is a no-op.
+image_size: 320
+resize_before_crop: 368
 augment: true
 horizontal_flip_probability: 0.5
 color_jitter_strength: 0.2

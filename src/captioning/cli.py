@@ -424,11 +424,33 @@ def run_test(config, run_id, artifact_path=None):
     with open("test_metrics.json", "w", encoding="utf-8") as handle:
         json.dump(metrics, handle, indent=2)
 
+    # One self-contained artifact: the evaluated weights, the vocabulary they
+    # were trained with, the config, and the test scores. Token ids are
+    # meaningless without the exact word index, and rebuilding that index
+    # depends on the seed, the split fraction and min_word_frequency -- so the
+    # weights alone are not a usable deliverable.
+    final_name = f"{config.get('run_name', 'caption')}_final.pth"
+    torch.save({
+        "model": model.state_dict(),
+        "vocabulary": vocabulary.itos,
+        "config": config,
+        "source_run_id": run_id,
+        "source_artifact_path": artifact_path or "weights",
+        "trained_epoch": checkpoint.get("epoch"),
+        "test_metrics": metrics,
+    }, final_name)
+
     with mlflow.start_run(run_name=f"test_{run_id[:8]}"):
-        mlflow.set_tags({"task": "captioning", "source_run_id": run_id})
+        mlflow.set_tags({
+            "task": "captioning",
+            "source_run_id": run_id,
+            "source_artifact_path": artifact_path or "weights",
+        })
         mlflow.log_metrics(flat_metrics("test", metrics))
         mlflow.log_artifact("test_metrics.json", artifact_path="test")
         mlflow.log_artifact("test_predictions.csv", artifact_path="test")
+        mlflow.log_artifact(final_name, artifact_path="final_model")
+        print(f"\nLogged {final_name} to this run under final_model/")
     return metrics
 
 
