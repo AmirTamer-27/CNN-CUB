@@ -136,7 +136,7 @@ def download_run_checkpoint(run_id, artifact_path, label="weights"):
     try:
         local = mlflow.artifacts.download_artifacts(
             run_id=run_id, artifact_path=artifact_path,
-            dst_path="outputs/downloaded_weights",
+            dst_path=f"outputs/downloaded_weights/{run_id}",
         )
     except Exception as error:
         available = list_run_artifacts(run_id)
@@ -250,6 +250,9 @@ CHECKPOINT_BOUND_KEYS = (
     "image_size", "resize_before_crop", "max_caption_length",
     "min_word_frequency", "tokenizer", "remove_stop_words",
     "validation_fraction", "seed", "num_classes",
+    # architecture choices: rebuilding with different values would not load
+    "encoder_head", "encoder_spatial_size", "decoder",
+    "transformer_layers", "transformer_heads", "transformer_feedforward",
 )
 
 
@@ -292,7 +295,7 @@ def run_training(config):
         mlflow.set_tags({
             "task": "captioning",
             "encoder": config.get("encoder", "bird_cnn_delayed_pooling"),
-            "decoder": "lstm",
+            "decoder": config.get("decoder", "lstm"),
             "warm_started": bool(config.get("encoder_weights") or config.get("encoder_run_id")),
         })
         mlflow.log_params(loggable_params(config))

@@ -1,0 +1,77 @@
+run_name: caption_transformer_basic
+task: captioning
+
+# EXPERIMENT: small transformer decoder that attends to image regions per word.
+#
+# Same frozen encoder, same 5x5 regions, same data, optimiser, learning rate and
+# epoch count as the 5x5 linear-head LSTM run, so the comparison is mostly about
+# the decoder. Three things differ because the transformer needs them:
+#   encoder_head: spatial   -- 25 separate region vectors, not one mixed vector
+#   feature_size: 256       -- each region's width = the transformer's width
+#   decoder_dropout: 0.1    -- the usual transformer value (the LSTM used 0.3)
+#
+# Why: with the linear head the decoder mixes the 25 regions with ONE fixed
+# recipe for the whole caption, and settled test CIDEr sits around 0.38.
+# Cross-attention picks a new mix for every word -- the head regions for
+# "crown", the lower regions for "belly".
+#
+# Deliberately small for 4,795 training images: 2 layers, 4 heads, 256 wide.
+
+# data
+train_dataset: Multimodal-Fatima/CUB_train
+test_dataset: Multimodal-Fatima/CUB_test
+validation_fraction: 0.2
+seed: 42
+dataloader_workers: 2
+
+# captions
+tokenizer: spacy
+remove_stop_words: false
+min_word_frequency: 3
+max_caption_length: 30
+
+# images -- 320 to match the frozen encoder's classification run
+image_size: 320
+resize_before_crop: 368
+augment: true
+horizontal_flip_probability: 0.5
+color_jitter_strength: 0.2
+
+# encoder -- same frozen checkpoint as every other run
+encoder: bird_cnn_delayed_pooling
+num_classes: 200
+feature_size: 256           # region width = transformer width (d_model)
+encoder_dropout: 0.2
+encoder_dropout2d: 0.0
+encoder_trainable: false
+encoder_pretrained_imagenet: false
+encoder_weights: null
+encoder_run_id: 6e6ca9d5dfd24a8399a690aa31c0dbdf
+encoder_artifact_path: weights
+encoder_align_image_size: true
+encoder_head: spatial       # keep the 25 regions separate
+encoder_spatial_size: 5     # 10x10 map pooled to 5x5 = 25 regions
+
+# decoder
+decoder: transformer
+transformer_layers: 2       # rounds of reread -> look -> think
+transformer_heads: 4        # parallel attention patterns per round
+transformer_feedforward: 1024
+decoder_dropout: 0.1
+
+# optimisation -- same as the 5x5 LSTM runs
+batch_size: 64
+epochs: 80
+optimizer: adam
+learning_rate: 0.0003
+weight_decay: 0.0
+grad_clip: 5.0
+lr_scheduler: none
+
+# checkpoint selection
+select_metric: CIDEr
+minimum_distinct_fraction: 0.10
+
+# tracking
+mlflow_experiment: bird-captioning
+mlflow_tracking_uri: https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow

@@ -95,8 +95,31 @@ class CaptionEncoder(nn.Module):
                 self.reduce = nn.Identity()
             self.spatial_shape = (map_channels, height, width)
             self.projection = nn.Linear(map_channels * height * width, feature_size)
+        elif head == "spatial":
+            # Plan step 1: keep the regions SEPARATE instead of mixing them into
+            # one vector, so a transformer decoder can choose among them per word.
+            self._strip_backbone_pooling()
+            map_channels, height, width = self._probe_feature_map(image_size)
+            if spatial_size and spatial_size < min(height, width):
+                self.reduce = nn.AdaptiveAvgPool2d(spatial_size)   # 10x10 -> 5x5
+                height = width = spatial_size
+            else:
+                self.reduce = nn.Identity()
+            self.spatial_shape = (map_channels, height, width)
+            regions = height * width                                # 25 at 5x5
+            # Shrink each region from 512 numbers to feature_size (256), with the
+            # SAME weights for every region.
+            self.projection = nn.Linear(map_channels, feature_size)
+            # Attention by itself has no sense of where a region sits. A learned
+            # vector per region position lets "top-centre" mean something.
+            self.region_position = nn.Parameter(torch.zeros(1, regions, feature_size))
+            nn.init.normal_(self.region_position, std=0.02)
+            # BatchNorm1d expects [B, C]; for [B, regions, C] LayerNorm is the fit.
+            self.norm = nn.LayerNorm(feature_size)
         else:
-            raise ValueError(f"Unknown encoder head: {head} (expected 'gap' or 'linear')")
+            raise ValueError(
+                f"Unknown encoder head: {head} (expected 'gap', 'linear' or 'spatial')"
+            )
 
     def _strip_backbone_pooling(self):
         """Make the backbone return its spatial map rather than a pooled vector.
@@ -168,11 +191,19 @@ class CaptionEncoder(nn.Module):
         return result
 
     def forward(self, images):
+        """gap/linear: [B, feature_size].  spatial: [B, regions, feature_size]."""
         if not self.trainable:
             self.backbone.eval()  # hold the BatchNorm statistics still
         with torch.set_grad_enabled(self.trainable and torch.is_grad_enabled()):
             features = self.backbone(images)
         features = self.reduce(features)
+
+        if self.head == "spatial":
+            # [B, 512, 5, 5] -> [B, 512, 25] -> [B, 25, 512]: one row per region
+            regions = features.flatten(2).transpose(1, 2)
+            regions = self.projection(self.dropout(regions))      # [B, 25, 256]
+            return self.norm(regions + self.region_position)
+
         if features.dim() > 2:
             features = features.flatten(1)
         return self.norm(self.projection(self.dropout(features)))
@@ -212,6 +243,64 @@ class LSTMDecoder(nn.Module):
         return self.output(self.dropout(outputs))
 
 
+class TransformerCaptionDecoder(nn.Module):
+    """Small transformer decoder that attends to image regions for every word.
+
+    Expects `regions` of shape [B, regions, d_model] from the encoder's
+    'spatial' head. The numbered comments match the plan's steps 2-7.
+    """
+
+    def __init__(self, vocabulary_size, d_model=256, layers=2, heads=4,
+                 feedforward=1024, max_len=30, pad_id=0, dropout=0.1):
+        super().__init__()
+        # Step 2: each word becomes d_model numbers...
+        self.embedding = nn.Embedding(vocabulary_size, d_model, padding_idx=pad_id)
+        # ...plus a learned vector for its position, since attention alone
+        # cannot tell "this bird has" from "bird has this".
+        self.position = nn.Embedding(max_len, d_model)
+        self.dropout = nn.Dropout(dropout)
+
+        # Steps 3-5 as one layer: self-attention (reread), cross-attention
+        # (look at the regions), feed-forward (think). norm_first puts the
+        # normalisation before each sub-step, which trains stably at a plain
+        # constant learning rate -- no warm-up schedule needed.
+        layer = nn.TransformerDecoderLayer(
+            d_model=d_model, nhead=heads, dim_feedforward=feedforward,
+            dropout=dropout, batch_first=True, norm_first=True,
+        )
+        # Step 6: stack `layers` of them.
+        self.layers = nn.TransformerDecoder(layer, num_layers=layers)
+        self.final_norm = nn.LayerNorm(d_model)
+        # Step 7: one score per vocabulary word at each position.
+        self.output = nn.Linear(d_model, vocabulary_size)
+
+    @staticmethod
+    def causal_mask(length, device):
+        """Step 3's mask: position i may only see positions <= i.
+
+        True means "blocked". Without it, teacher forcing would let every
+        position read the answer it is supposed to predict.
+        """
+        return torch.triu(
+            torch.ones(length, length, dtype=torch.bool, device=device), diagonal=1,
+        )
+
+    def forward(self, regions, caption_inputs):
+        """Teacher forcing: all positions at once. Returns [B, L, vocabulary]."""
+        length = caption_inputs.size(1)
+        positions = torch.arange(length, device=caption_inputs.device)
+        words = self.embedding(caption_inputs) + self.position(positions)   # step 2
+        hidden = self.layers(
+            tgt=self.dropout(words),
+            memory=regions,                                    # step 4 looks here
+            tgt_mask=self.causal_mask(length, caption_inputs.device),       # step 3
+        )
+        # No separate padding mask is needed: the causal mask means a real word
+        # never sees the <pad> tokens after it, and the loss ignores the
+        # predictions made at <pad> positions.
+        return self.output(self.final_norm(hidden))                         # step 7
+
+
 class CaptionModel(nn.Module):
     """Teacher forcing in forward(); free-running decoding in generate()."""
 
@@ -237,6 +326,8 @@ class CaptionModel(nn.Module):
         """
         if features is None:
             features = self.encoder(images)
+        if isinstance(self.decoder, TransformerCaptionDecoder):
+            return self._generate_transformer(features, max_len)
 
         state = self.decoder.initial_state(features)
         batch = features.size(0)
@@ -262,6 +353,37 @@ class CaptionModel(nn.Module):
                 break
         return sequences
 
+    def _generate_transformer(self, regions, max_len):
+        """Greedy generation for the transformer decoder.
+
+        Each step reruns the decoder over every word chosen so far and keeps
+        only the last position's prediction. Simple rather than fast -- fine
+        for captions of at most ~30 words.
+        """
+        batch = regions.size(0)
+        tokens = torch.full((batch, 1), self.sos_id, device=regions.device, dtype=torch.long)
+        finished = torch.zeros(batch, dtype=torch.bool, device=regions.device)
+        sequences = [[] for _ in range(batch)]
+        # The position table has max_len rows and <sos> uses one of them.
+        steps = min(max_len, self.decoder.position.num_embeddings) - 1
+
+        for _ in range(steps):
+            logits = self.decoder(regions, tokens)[:, -1]         # last position only
+            logits[:, self.banned_ids] = float("-inf")
+            chosen = logits.argmax(dim=-1, keepdim=True)
+            tokens = torch.cat([tokens, chosen], dim=1)           # feed it back in
+            for row in range(batch):
+                if finished[row]:
+                    continue
+                word = chosen[row, 0].item()
+                if word == self.eos_id:
+                    finished[row] = True
+                else:
+                    sequences[row].append(word)
+            if bool(finished.all()):
+                break
+        return sequences
+
 
 def create_caption_model(config, vocabulary):
     """Build the model described by a config dict."""
@@ -277,13 +399,40 @@ def create_caption_model(config, vocabulary):
         spatial_size=config.get("encoder_spatial_size", 3),
         image_size=config.get("image_size", 224),
     )
-    decoder = LSTMDecoder(
-        vocabulary_size=len(vocabulary),
-        embedding_size=config.get("embedding_size", 256),
-        hidden_size=config.get("hidden_size", 512),
-        feature_size=config.get("feature_size", 512),
-        layers=config.get("lstm_layers", 1),
-        pad_id=vocabulary.pad_id,
-        dropout=config.get("decoder_dropout", 0.3),
-    )
+    decoder_type = config.get("decoder", "lstm")
+    head = config.get("encoder_head", "gap")
+
+    if decoder_type == "transformer":
+        if head != "spatial":
+            raise ValueError(
+                "decoder: transformer needs encoder_head: spatial -- it attends "
+                f"over separate regions, but encoder_head is '{head}'."
+            )
+        decoder = TransformerCaptionDecoder(
+            vocabulary_size=len(vocabulary),
+            d_model=config.get("feature_size", 256),    # must match the regions' width
+            layers=config.get("transformer_layers", 2),
+            heads=config.get("transformer_heads", 4),
+            feedforward=config.get("transformer_feedforward", 1024),
+            max_len=config.get("max_caption_length", 30),
+            pad_id=vocabulary.pad_id,
+            dropout=config.get("decoder_dropout", 0.1),
+        )
+    elif decoder_type == "lstm":
+        if head == "spatial":
+            raise ValueError(
+                "encoder_head: spatial returns separate regions, which the LSTM "
+                "decoder cannot use. Use encoder_head gap/linear, or decoder: transformer."
+            )
+        decoder = LSTMDecoder(
+            vocabulary_size=len(vocabulary),
+            embedding_size=config.get("embedding_size", 256),
+            hidden_size=config.get("hidden_size", 512),
+            feature_size=config.get("feature_size", 512),
+            layers=config.get("lstm_layers", 1),
+            pad_id=vocabulary.pad_id,
+            dropout=config.get("decoder_dropout", 0.3),
+        )
+    else:
+        raise ValueError(f"Unknown decoder: {decoder_type} (expected 'lstm' or 'transformer')")
     return CaptionModel(encoder, decoder, vocabulary)
