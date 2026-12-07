@@ -63,6 +63,42 @@ def sanity_check(client, run_id, params, results):
     return logged
 
 
+def cross_check(model, settings, masked_loader, device, batches=3):
+    """Pinpoint why a reproduced PSNR differs from the logged one.
+
+    Scores the same weights with the exact training validate() on (a) the training
+    pipeline's validation loader and (b) this tool's masked loader, and compares their
+    first batches pixel for pixel.
+    """
+    import datasets
+    import PIL
+    from src.data.dataset import make_loaders
+    from src.training.colorization.train import validate
+
+    print(f"\nVersions: torch {torch.__version__} | datasets {datasets.__version__} | "
+          f"Pillow {PIL.__version__}")
+    print(f"validation_fraction {settings['validation_fraction']} | seed {settings['seed']} "
+          f"| batch_size {settings['batch_size']}")
+    _, training_loader, _ = make_loaders(settings)
+    psnr_training = validate(model, training_loader, device)[2]
+    psnr_masked = validate(model, masked_loader, device)[2]
+    print(f"Training validate() on training loader: {psnr_training:.4f} dB")
+    print(f"Training validate() on masked loader:   {psnr_masked:.4f} dB")
+    identical = True
+    for index, (a, b) in enumerate(zip(training_loader, masked_loader)):
+        if index == batches:
+            break
+        same = torch.equal(a["image"], b["image"])
+        identical &= same
+        print(f"Batch {index}: images identical = {same}"
+              + ("" if same else f" (max abs diff {(a['image'] - b['image']).abs().max():.4f})"))
+    if not identical:
+        print("-> The two data pipelines produce different validation images.")
+    elif abs(psnr_training - psnr_masked) < 1e-6:
+        print("-> Same images, same PSNR: the weights or environment differ from training time, "
+              "not the data pipeline.")
+
+
 def log_results(run, args, results, logged_psnr):
     mlflow.set_tracking_uri(TRACKING_URI)
     with mlflow.start_run(experiment_id=run.info.experiment_id,
@@ -92,6 +128,8 @@ def main():
     parser.add_argument("--encoder-run-id", required=True,
                         help="MLflow classification run with the original encoder weights")
     parser.add_argument("--no-log", action="store_true", help="Print only; skip MLflow")
+    parser.add_argument("--cross-check", action="store_true",
+                        help="Diagnose a PSNR mismatch: compare with the training pipeline")
     args = parser.parse_args()
 
     with open(args.config) as file:
@@ -119,6 +157,8 @@ def main():
     results = evaluate_bird_pixels(model, loader, device)
     print_table(results)
     logged_psnr = sanity_check(client, args.colorization_run_id, run.data.params, results)
+    if args.cross_check:
+        cross_check(model, settings, loader, device)
     if not args.no_log:
         log_results(run, args, results, logged_psnr)
 
