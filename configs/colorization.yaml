@@ -27,7 +27,7 @@ checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_ycbcr_best.pth
 #   full -> every pixel (what earlier runs logged)
 #   bird -> bird pixels only, weighted by the soft mask; also logs validation_full_psnr
 #           and validation_background_psnr. Checkpoint choice and early stopping follow it.
-validation_region: bird
+validation_region: full
 
 early_stopping_patience: 8
 early_stopping_min_delta: 0.0001
