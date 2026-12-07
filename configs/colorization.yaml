@@ -1,5 +1,7 @@
-run_name: colorization_unet_MAE_partial_improvedEncoder
+run_name: colorization_unet_MAE_partial_improvedEncoder_ycbcr
 loss_function: MAE
+# rgb: predict R,G,B directly. ycbcr: keep the input gray as luma, predict only Cb/Cr.
+color_space: ycbcr
 model: bird_cnn_delayed_pooling
 num_classes: 200
 dropout: 0.3
@@ -19,7 +21,13 @@ trainable_encoder_blocks:
   - block5
   - block6
 adapt_trainable_batch_norm: true
-checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_best.pth
+checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_ycbcr_best.pth
+
+# Where validation PSNR/MAE/MSE are measured. Training loss is unchanged (full image).
+#   full -> every pixel (what earlier runs logged)
+#   bird -> bird pixels only, weighted by the soft mask; also logs validation_full_psnr
+#           and validation_background_psnr. Checkpoint choice and early stopping follow it.
+validation_region: bird
 
 early_stopping_patience: 8
 early_stopping_min_delta: 0.0001

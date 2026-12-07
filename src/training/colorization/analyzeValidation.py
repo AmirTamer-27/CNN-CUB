@@ -16,7 +16,7 @@ import yaml
 from src.data.dataset import check_image_source, make_loaders
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
-from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet
+from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet, BirdYCbCrUNet
 from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
 
 
@@ -97,9 +97,14 @@ def build_model(config, colorization_run_id, device):
         torch.load(encoder_path, map_location="cpu", weights_only=True)
     )
 
-    if color_space not in ("rgb", "lab"):
+    model_classes = {  # "lab" is kept only to load runs trained before it was removed
+        "rgb": BirdColorizationUNet,
+        "ycbcr": BirdYCbCrUNet,
+        "lab": BirdLabRegressionUNet,
+    }
+    if color_space not in model_classes:
         raise ValueError(f"Unsupported color space: {color_space}")
-    model_class = BirdLabRegressionUNet if color_space == "lab" else BirdColorizationUNet
+    model_class = model_classes[color_space]
     model = model_class(
         encoder=encoder,
         trainable_encoder_blocks=[],

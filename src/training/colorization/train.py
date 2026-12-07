@@ -1,4 +1,4 @@
-"""Train RGB or Lab-regression U-Net using a Phase 1 encoder from MLflow."""
+"""Train an RGB or YCbCr (luma-preserving) U-Net using a Phase 1 encoder from MLflow."""
 
 import argparse
 import math
@@ -11,14 +11,16 @@ from torchvision.transforms.functional import rgb_to_grayscale
 from tqdm.auto import tqdm
 import yaml
 
-from src.data.dataset import check_image_source, make_loaders
+from src.data.dataset import check_image_source, make_loaders, make_masked_validation_loader
+from src.evaluation.colorization_metrics import MaskedErrorAccumulator
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
-from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet
-from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
+from src.models.colorization_unet import BirdColorizationUNet, BirdYCbCrUNet
+
+COLOR_SPACES = {"rgb": BirdColorizationUNet, "ycbcr": BirdYCbCrUNet}
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device, color_space="rgb"):
+def train_one_epoch(model, loader, criterion, optimizer, device):
     model.train()
     total_loss = 0.0
     total_images = 0
@@ -27,15 +29,11 @@ def train_one_epoch(model, loader, criterion, optimizer, device, color_space="rg
         target_rgb = batch["image"].to(
             device, non_blocking=device.type == "cuda"
         )
-        if color_space == "lab":
-            encoder_input, _, target = prepare_lab(target_rgb)
-        else:
-            encoder_input = rgb_to_grayscale(target_rgb, num_output_channels=3)
-            target = target_rgb
+        encoder_input = rgb_to_grayscale(target_rgb, num_output_channels=3)
 
         optimizer.zero_grad()
-        prediction = model(encoder_input)
-        loss = criterion(prediction, target)
+        prediction = model(encoder_input)  # RGB in both modes; loss stays in RGB
+        loss = criterion(prediction, target_rgb)
         loss.backward()
         optimizer.step()
 
@@ -46,7 +44,14 @@ def train_one_epoch(model, loader, criterion, optimizer, device, color_space="rg
     return total_loss / total_images
 
 
-def validate(model, loader, device, color_space="rgb"):
+def predict_rgb(model, target_rgb):
+    """Run the model on the gray version of `target_rgb`; returns (prediction, target) in RGB."""
+    grayscale = rgb_to_grayscale(target_rgb, num_output_channels=3)
+    return model(grayscale), target_rgb
+
+
+def validate(model, loader, device):
+    """Full-image validation MAE, MSE and PSNR (every pixel counts equally)."""
     model.eval()
     total_mae = 0.0
     total_images = 0
@@ -58,14 +63,7 @@ def validate(model, loader, device, color_space="rgb"):
             target_rgb = batch["image"].to(
                 device, non_blocking=device.type == "cuda"
             )
-            if color_space == "lab":
-                encoder_input, lightness, target_ab = prepare_lab(target_rgb)
-                predicted_ab = model(encoder_input)
-                predicted_rgb = lab_ab_to_rgb(lightness, predicted_ab)
-                target_rgb = lab_ab_to_rgb(lightness, target_ab)
-            else:
-                grayscale = rgb_to_grayscale(target_rgb, num_output_channels=3)
-                predicted_rgb = model(grayscale)
+            predicted_rgb, target_rgb = predict_rgb(model, target_rgb)
             mae = torch.mean(torch.abs(predicted_rgb - target_rgb))
 
             batch_size = target_rgb.size(0)
@@ -85,6 +83,29 @@ def validate(model, loader, device, color_space="rgb"):
         validation_psnr = 10 * math.log10(1.0 / validation_mse)
 
     return validation_mae, validation_mse, validation_psnr
+
+
+def validate_regions(model, loader, device):
+    """Validation error split into full, bird and background pixels.
+
+    The loader must supply a soft bird `mask` per image (make_masked_validation_loader).
+    Returns {"full"|"bird"|"background": {"mae", "mse", "psnr"}}.
+    """
+    model.eval()
+    accumulator = MaskedErrorAccumulator()
+
+    with torch.no_grad():
+        for batch in tqdm(loader, desc="Colorization validation"):
+            if "mask" not in batch:
+                raise ValueError(
+                    "Bird-pixel validation needs masks; use make_masked_validation_loader."
+                )
+            target_rgb = batch["image"].to(device, non_blocking=device.type == "cuda")
+            alpha = batch["mask"].to(device, non_blocking=device.type == "cuda")
+            predicted_rgb, target_rgb = predict_rgb(model, target_rgb)
+            accumulator.update(predicted_rgb, target_rgb, alpha)
+
+    return accumulator.results()
 
 
 def save_colorization_weights(model, checkpoint_path):
@@ -116,13 +137,16 @@ def main():
     with open(args.config) as file:
         config = yaml.safe_load(file)
     color_space = config.get("color_space", "rgb")
-    if color_space not in ("rgb", "lab"):
-        raise ValueError("color_space must be 'rgb' or 'lab'.")
+    if color_space not in COLOR_SPACES:
+        raise ValueError("color_space must be 'rgb' or 'ycbcr'.")
 
     loss_name = str(config.get("loss_function", "MAE")).upper()
     if loss_name not in ("MAE", "MSE"):
         raise ValueError("loss_function must be MAE or MSE.")
     check_image_source(config)  # fail before downloading weights or data
+    validation_region = config.get("validation_region", "full")
+    if validation_region not in ("full", "bird"):
+        raise ValueError("validation_region must be 'full' or 'bird'.")
 
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
@@ -150,8 +174,7 @@ def main():
         torch.load(weights_path, map_location="cpu", weights_only=True)
     )
 
-    model_class = BirdLabRegressionUNet if color_space == "lab" else BirdColorizationUNet
-    model = model_class(
+    model = COLOR_SPACES[color_space](
         encoder=encoder,
         trainable_encoder_blocks=config.get("trainable_encoder_blocks", []),
         adapt_trainable_batch_norm=config.get(
@@ -169,6 +192,9 @@ def main():
     )
 
     train_loader, validation_loader, _ = make_loaders(config)
+    if validation_region == "bird":
+        # Same validation images, plus an aligned bird mask for each.
+        validation_loader = make_masked_validation_loader(config)
     criterion = nn.MSELoss() if loss_name == "MSE" else nn.L1Loss()
 
     decoder_parameters = []
@@ -231,13 +257,14 @@ def main():
             "decoder_learning_rate": decoder_learning_rate,
             "encoder_learning_rate": encoder_learning_rate,
             "weight_decay": config.get("weight_decay", 0.0),
-            "loss": f"{loss_name.lower()}_normalized_ab" if color_space == "lab" else loss_name.lower(),
+            "loss": loss_name.lower(),
             "color_space": color_space,
             "use_bounding_boxes": config.get("use_bounding_boxes", False),
             "use_segmentation": config.get("use_segmentation", False),
             "segmentation_dir": config.get("segmentation_dir", "not_used"),
             "segmentation_fill": str(config.get("segmentation_fill", "not_used")),
             "seed": config["seed"],
+            "validation_region": validation_region,
             "early_stopping_metric": f"validation_{loss_name.lower()}",
             "early_stopping_patience": early_stopping_patience,
             "early_stopping_min_delta": early_stopping_min_delta,
@@ -245,28 +272,43 @@ def main():
 
         for epoch in range(config["epochs"]):
             train_loss = train_one_epoch(
-                model, train_loader, criterion, optimizer, device, color_space
+                model, train_loader, criterion, optimizer, device
             )
-            validation_mae, validation_mse, validation_psnr = validate(
-                model, validation_loader, device, color_space
-            )
+            region_metrics = {}
+            if validation_region == "bird":
+                regions = validate_regions(model, validation_loader, device)
+                selected = regions["bird"]
+                validation_mae, validation_mse, validation_psnr = (
+                    selected["mae"], selected["mse"], selected["psnr"])
+                region_metrics = {
+                    "validation_full_psnr": regions["full"]["psnr"],
+                    "validation_bird_psnr": regions["bird"]["psnr"],
+                    "validation_background_psnr": regions["background"]["psnr"],
+                }
+            else:
+                validation_mae, validation_mse, validation_psnr = validate(
+                    model, validation_loader, device
+                )
 
+            # Checkpoint choice and early stopping follow the chosen validation region.
             validation_loss = validation_mse if loss_name == "MSE" else validation_mae
 
             print(
                 f"Epoch {epoch + 1}/{config['epochs']} | "
-                f"Train {'ab' if color_space == 'lab' else 'RGB'} {loss_name}: {train_loss:.4f} | "
-                f"Validation RGB MAE: {validation_mae:.4f} | "
-                f"Validation RGB MSE: {validation_mse:.6f} | "
-                f"Validation PSNR: {validation_psnr:.2f} dB"
+                f"Train RGB {loss_name}: {train_loss:.4f} | "
+                f"Validation {validation_region} RGB MAE: {validation_mae:.4f} | "
+                f"Validation {validation_region} RGB MSE: {validation_mse:.6f} | "
+                f"Validation {validation_region} PSNR: {validation_psnr:.2f} dB"
+                + (f" (full image {region_metrics['validation_full_psnr']:.2f} dB)"
+                   if region_metrics else "")
             )
             mlflow.log_metrics(
                 {
-                    (f"train_ab_{loss_name.lower()}" if color_space == "lab"
-                     else f"train_{loss_name.lower()}"): train_loss,
+                    f"train_{loss_name.lower()}": train_loss,
                     "validation_mae": validation_mae,
                     "validation_mse": validation_mse,
                     "validation_psnr": validation_psnr,
+                    **region_metrics,
                 },
                 step=epoch + 1,
             )

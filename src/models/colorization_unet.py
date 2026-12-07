@@ -131,6 +131,41 @@ class BirdColorizationUNet(nn.Module):
         return torch.sigmoid(self.output_layer(self.decode(grayscale)))
 
 
+# Same luma weights torchvision's rgb_to_grayscale uses to build the encoder input.
+LUMA_RED, LUMA_GREEN, LUMA_BLUE = 0.2989, 0.587, 0.114
+
+
+def ycbcr_to_rgb(luma, cb, cr):
+    """Rebuild RGB from luma plus Cb/Cr so the result's luma equals `luma` exactly.
+
+    Red and blue come straight from the chroma; green is solved from the luma equation.
+    Each argument is [B, 1, H, W]; returns [B, 3, H, W] (unclamped).
+    """
+    red = luma + 2 * (1 - LUMA_RED) * cr
+    blue = luma + 2 * (1 - LUMA_BLUE) * cb
+    green = (luma - LUMA_RED * red - LUMA_BLUE * blue) / LUMA_GREEN
+    return torch.cat([red, green, blue], dim=1)
+
+
+class BirdYCbCrUNet(BirdColorizationUNet):
+    """Predict only Cb/Cr; the input gray channel is used unchanged as luma.
+
+    Output is RGB, so the loss and PSNR stay in RGB, but lightness cannot drift.
+    """
+
+    def __init__(self, encoder=None, trainable_encoder_blocks=None,
+                 adapt_trainable_batch_norm=False):
+        super().__init__(encoder, trainable_encoder_blocks, adapt_trainable_batch_norm)
+        self.output_layer = nn.Conv2d(16, 2, kernel_size=1)
+
+    def forward(self, grayscale):
+        luma = grayscale[:, :1]
+        chroma = 0.5 * torch.tanh(self.output_layer(self.decode(grayscale)))
+        rgb = ycbcr_to_rgb(luma, chroma[:, :1], chroma[:, 1:])
+        # Train unclamped so gradients survive; clamp for scoring/display.
+        return rgb if self.training else rgb.clamp(0.0, 1.0)
+
+
 class BirdLabRegressionUNet(BirdColorizationUNet):
     """Predict normalized Lab a/b values from the L channel."""
 

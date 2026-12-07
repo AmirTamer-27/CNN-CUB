@@ -237,5 +237,45 @@ class MaskedLoaderTests(unittest.TestCase):
         self.assertTrue(torch.all(batch["image"][:, 2][bird] < 0.1))
 
 
+class ValidateRegionsTests(unittest.TestCase):
+    """Bird = left half (model exact there); background = right half (model wrong by 0.5)."""
+
+    def setUp(self):
+        class Constant(nn.Module):
+            def forward(self, gray):
+                return torch.full_like(gray, 0.5)
+
+        self.model = Constant()
+        target = torch.zeros(2, 3, 4, 4)
+        target[:, :, :, :2] = 0.5
+        mask = torch.zeros(2, 1, 4, 4)
+        mask[:, :, :, :2] = 1.0
+        self.batch = {"image": target, "mask": mask}
+
+    def test_bird_psnr_ignores_background_error(self):
+        from src.training.colorization.train import validate_regions
+
+        regions = validate_regions(self.model, [self.batch], torch.device("cpu"))
+        self.assertEqual(regions["bird"]["psnr"], float("inf"))
+        self.assertAlmostEqual(regions["background"]["mse"], 0.25)
+        self.assertAlmostEqual(regions["full"]["mse"], 0.125)
+
+    def test_full_validate_is_unchanged_and_needs_no_mask(self):
+        from src.training.colorization.train import validate
+
+        mae, mse, psnr = validate(self.model, [{"image": self.batch["image"]}],
+                                  torch.device("cpu"))
+        self.assertAlmostEqual(mse, 0.125, places=6)
+        self.assertAlmostEqual(mae, 0.25, places=6)
+        self.assertAlmostEqual(psnr, psnr_from_mse(0.125), places=5)
+
+    def test_bird_validation_without_masks_is_rejected(self):
+        from src.training.colorization.train import validate_regions
+
+        with self.assertRaises(ValueError):
+            validate_regions(self.model, [{"image": self.batch["image"]}],
+                             torch.device("cpu"))
+
+
 if __name__ == "__main__":
     unittest.main()

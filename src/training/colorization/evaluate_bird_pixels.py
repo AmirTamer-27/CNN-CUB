@@ -21,8 +21,8 @@ from src.training.colorization.analyzeValidation import build_model, restore_ima
 
 def run_settings(config, params):
     """Use the settings the colorization run trained with, not whatever the YAML says now."""
-    if params.get("color_space", "rgb") != "rgb":
-        raise ValueError("Bird-pixel evaluation supports RGB colorization runs only.")
+    if params.get("color_space", "rgb") not in ("rgb", "ycbcr"):
+        raise ValueError("Bird-pixel evaluation supports rgb and ycbcr runs only.")
     settings = dict(config)
     settings["image_size"] = int(params["image_size"])
     settings["seed"] = int(params["seed"])
@@ -56,9 +56,11 @@ def sanity_check(client, run_id, params, results):
         print("Sanity check skipped: no matching logged metrics.")
         return None
     step, logged = found
-    measured = results["model"]["full"]["psnr"]
+    # Runs trained with validation_region: bird logged bird-pixel PSNR as validation_psnr.
+    region = params.get("validation_region", "full")
+    measured = results["model"][region]["psnr"]
     status = "OK" if abs(measured - logged) < 0.05 else "MISMATCH - check weights/split/image mode"
-    print(f"Sanity check: full PSNR {measured:.2f} dB vs {logged:.2f} dB logged at "
+    print(f"Sanity check: {region} PSNR {measured:.2f} dB vs {logged:.2f} dB logged at "
           f"epoch {step} -> {status}")
     return logged
 
