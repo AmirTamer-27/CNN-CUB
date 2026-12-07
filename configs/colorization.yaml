@@ -35,8 +35,8 @@ early_stopping_min_delta: 0.0001
 # Bird-only input: set exactly one of these to true (checked at startup).
 #   use_bounding_boxes -> crop to the bird box, background inside the box kept
 #   use_segmentation   -> paint background gray with the soft mask, then crop to the box
-use_bounding_boxes: false
-use_segmentation: true
+use_bounding_boxes: true
+use_segmentation: false
 # Needed by both options: images.txt and bounding_boxes.txt live here.
 bbox_annotation_dir: src/data/CUB_200_2011
 segmentation_dir: src/data/CUB_200_2011/segmentations
