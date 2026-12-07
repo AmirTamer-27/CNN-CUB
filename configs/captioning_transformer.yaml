@@ -59,6 +59,14 @@ transformer_heads: 4        # parallel attention patterns per round
 transformer_feedforward: 1024
 decoder_dropout: 0.1
 
+# which of an image's ten captions training draws
+#   random    -- any of the ten (the old behaviour)
+#   consensus -- only the consensus_top_k captions that agree most with the
+#                other nine (leave-one-out CIDEr, training images only).
+#                Validation and test are unaffected.
+caption_selection: random
+consensus_top_k: 3
+
 # optimisation -- same as the 5x5 LSTM runs
 batch_size: 64
 epochs: 80

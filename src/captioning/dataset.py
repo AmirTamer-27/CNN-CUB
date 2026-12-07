@@ -6,6 +6,10 @@ the model see all ten over many epochs. Validation and test always take the
 first caption so the teacher-forced loss is deterministic; all ten stay
 available as `references` for the generation metrics.
 
+With `caption_selection: consensus` training samples only from each image's
+top-k captions by leave-one-out CIDEr (see consensus.py) instead of all ten.
+Evaluation is identical either way.
+
 The split is by IMAGE, never by (image, caption) pair. Splitting by pair would
 put the same photo in train and validation and leak.
 """
@@ -77,6 +81,17 @@ class CUBCaptionDataset(Dataset):
         self.references = [
             [" ".join(tokens) for tokens in row] for row in token_lists
         ]
+        # Which of an image's captions training may draw. Default: all of them.
+        self.caption_pools = [list(range(len(row))) for row in self.captions]
+
+    def set_caption_pools(self, pools):
+        """Restrict training draws to these caption indices per image."""
+        if len(pools) != len(self.captions):
+            raise ValueError("One pool per image is required.")
+        for pool, row in zip(pools, self.captions):
+            if not pool or any(index >= len(row) for index in pool):
+                raise ValueError("Every pool needs at least one valid caption index.")
+        self.caption_pools = [list(pool) for pool in pools]
 
     def __len__(self):
         return len(self.frame)
@@ -86,7 +101,7 @@ class CUBCaptionDataset(Dataset):
         image = Image.open(io.BytesIO(image_to_bytes(raw))).convert("RGB")
         image = self.image_transform(image)
         if self.training:
-            caption = random.choice(self.captions[index])
+            caption = self.captions[index][random.choice(self.caption_pools[index])]
         else:
             caption = self.captions[index][0]
         return image, torch.tensor(caption), index
@@ -100,11 +115,14 @@ def collate_captions(batch, pad_id):
     return torch.stack(images), captions, torch.tensor(indices)
 
 
-def make_caption_loaders(config):
+def make_caption_loaders(config, select_captions=True):
     """Load CUB, split by image, build the vocabulary, return loaders.
 
     Returns a dict with train/validation/test loaders and datasets, the
     vocabulary, and the token counter for inspection.
+
+    select_captions=False skips the consensus scoring (a few minutes); the
+    test and diagnose commands do not train, so they pass it.
     """
     from datasets import load_dataset
 
@@ -145,6 +163,22 @@ def make_caption_loaders(config):
         )
         for name in frames
     }
+
+    selection = config.get("caption_selection", "random")
+    if selection not in ("random", "consensus"):
+        raise ValueError(
+            f"caption_selection must be 'random' or 'consensus', got {selection!r}"
+        )
+    if selection == "consensus" and select_captions:
+        from src.captioning.consensus import (
+            format_selection_report, leave_one_out_scores, top_k_pools,
+        )
+
+        rows = datasets["train"].references
+        scores = leave_one_out_scores(rows)
+        pools = top_k_pools(scores, config.get("consensus_top_k", 3))
+        datasets["train"].set_caption_pools(pools)
+        print(format_selection_report(rows, scores, pools))
 
     collate = partial(collate_captions, pad_id=vocabulary.pad_id)
     workers = config.get("dataloader_workers", 2)

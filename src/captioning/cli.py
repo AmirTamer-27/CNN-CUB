@@ -390,7 +390,7 @@ def run_test(config, run_id, artifact_path=None):
     checkpoint = torch.load(local, map_location="cpu")
     config = apply_checkpoint_config(config, checkpoint)
 
-    data = make_caption_loaders(config)
+    data = make_caption_loaders(config, select_captions=False)
     vocabulary = data["vocabulary"]
     if "vocabulary" in checkpoint and list(checkpoint["vocabulary"]) != vocabulary.itos:
         raise ValueError(
@@ -466,7 +466,7 @@ def run_diagnose(config, weights_path):
     checkpoint = torch.load(weights_path, map_location="cpu")
     config = apply_checkpoint_config(config, checkpoint)
 
-    data = make_caption_loaders(config)
+    data = make_caption_loaders(config, select_captions=False)
     vocabulary = data["vocabulary"]
     if "vocabulary" in checkpoint and list(checkpoint["vocabulary"]) != vocabulary.itos:
         raise ValueError(
@@ -480,6 +480,17 @@ def run_diagnose(config, weights_path):
         model, data["loaders"]["validation"], vocabulary, device,
         max_len=config["max_caption_length"],
     )
+
+
+def run_consensus_check(config):
+    """Print the style mix of all captions vs the consensus-selected ones.
+
+    Builds the data only (no encoder, no training), so it takes a few minutes
+    and tells you what option A will teach before you spend a full run on it.
+    """
+    config = dict(config)
+    config["caption_selection"] = "consensus"
+    make_caption_loaders(config)
 
 
 def main():
@@ -500,6 +511,12 @@ def main():
     diagnose_command.add_argument("--config", required=True)
     diagnose_command.add_argument("--weights", required=True)
 
+    check_command = commands.add_parser(
+        "consensus-check",
+        help="Show which caption styles consensus selection keeps (no training)",
+    )
+    check_command.add_argument("--config", required=True)
+
     arguments = parser.parse_args()
     config = load_config(arguments.config)
 
@@ -507,6 +524,8 @@ def main():
         run_training(config)
     elif arguments.command == "test":
         run_test(config, arguments.run_id, arguments.artifact_path)
+    elif arguments.command == "consensus-check":
+        run_consensus_check(config)
     else:
         run_diagnose(config, arguments.weights)
 
