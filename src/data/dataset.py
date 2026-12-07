@@ -3,17 +3,39 @@ import torch
 from torch.utils.data import DataLoader
 from src.data.transforms import prepare_images
 from src.data.bounding_boxes import crop_dataset
+from src.data.segmentation import segment_dataset
+
+
+def check_image_source(config):
+    """Bounding-box crops and segmentation are alternative bird-only inputs."""
+    if config.get("use_bounding_boxes", False) and config.get("use_segmentation", False):
+        raise ValueError(
+            "use_bounding_boxes and use_segmentation cannot both be true; choose one."
+        )
+
+
+def isolate_bird(dataset, config):
+    """Apply the configured bird-only preprocessing; otherwise keep full images."""
+    check_image_source(config)
+    annotation_dir = config.get("bbox_annotation_dir", "data/CUB_200_2011")
+    if config.get("use_segmentation", False):
+        return segment_dataset(
+            dataset, annotation_dir,
+            config.get("segmentation_dir", f"{annotation_dir}/segmentations"),
+            config.get("segmentation_fill", (128, 128, 128)),
+        )
+    if config.get("use_bounding_boxes", False):
+        return crop_dataset(dataset, annotation_dir)
+    return dataset
 
 
 def make_loaders(config):
     # Import here so loading CLI help never downloads or loads the dataset.
     from datasets import load_dataset
 
-    full_train = load_dataset(config["train_dataset"], split="train")
-    if config.get("use_bounding_boxes", False):
-        full_train = crop_dataset(
-            full_train, config.get("bbox_annotation_dir", "data/CUB_200_2011"),
-        )
+    full_train = isolate_bird(
+        load_dataset(config["train_dataset"], split="train"), config,
+    )
     split = full_train.train_test_split(
         test_size=config["validation_fraction"],
         stratify_by_column="label",
@@ -67,11 +89,7 @@ def make_test_loader(config):
     """Official test split, with the same deterministic preparation as validation."""
     from datasets import load_dataset
 
-    test = load_dataset("Multimodal-Fatima/CUB_test", split="test")
-    if config.get("use_bounding_boxes", False):
-        test = crop_dataset(
-            test, config.get("bbox_annotation_dir", "data/CUB_200_2011"),
-        )
+    test = isolate_bird(load_dataset("Multimodal-Fatima/CUB_test", split="test"), config)
     class_names = test.features["label"].names
 
     def prepare_test(batch):

@@ -1,4 +1,5 @@
 """Download a saved MLflow state dict and evaluate the official CUB test split."""
+import ast
 from pathlib import Path
 
 import mlflow
@@ -8,6 +9,7 @@ import torch
 from torch import nn
 from tqdm.auto import tqdm
 
+from src.data.dataset import check_image_source
 from src.evaluation.metrics import classification_metrics
 
 
@@ -31,6 +33,16 @@ def download_run_weights(config, run_id, artifact_path=None):
         if value not in ("true", "false"):
             raise ValueError("Invalid use_bounding_boxes parameter in source run.")
         effective["use_bounding_boxes"] = value == "true"
+    # Runs logged before segmentation existed used full images or bounding boxes.
+    segmentation = run.data.params.get("use_segmentation", "false").lower()
+    if segmentation not in ("true", "false"):
+        raise ValueError("Invalid use_segmentation parameter in source run.")
+    effective["use_segmentation"] = segmentation == "true"
+    if effective["use_segmentation"]:
+        fill = run.data.params.get("segmentation_fill", "not_used")
+        if fill != "not_used":
+            effective["segmentation_fill"] = ast.literal_eval(fill)
+    check_image_source(effective)
     if effective["model"] == "resnext101":
         raise ValueError("test currently supports scratch CNNs, not the separate ResNeXt pipeline.")
 
@@ -51,7 +63,8 @@ def download_run_weights(config, run_id, artifact_path=None):
         raise ValueError("The selected artifact must be a weights file, not a directory.")
     print(f"Source run: {run_id}\nWeights: {path}")
     print(f"Test input: {effective['image_size']}px; bounding boxes: "
-          f"{effective.get('use_bounding_boxes', False)}")
+          f"{effective.get('use_bounding_boxes', False)}; segmentation: "
+          f"{effective['use_segmentation']}")
     return effective, path, run.info.experiment_id, artifact_path
 
 
@@ -96,6 +109,7 @@ def log_test_results(metrics, report, count, config, source_run_id,
             "weights_artifact": artifact_path,
             "model": config["model"], "image_size": config["image_size"],
             "use_bounding_boxes": config.get("use_bounding_boxes", False),
+            "use_segmentation": config.get("use_segmentation", False),
             "bbox_annotation_dir": config.get("bbox_annotation_dir", "data/CUB_200_2011"),
             "test_dataset": "Multimodal-Fatima/CUB_test", "test_samples": count,
             "batch_size": config["batch_size"],

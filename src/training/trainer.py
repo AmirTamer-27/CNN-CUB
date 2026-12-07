@@ -1,4 +1,6 @@
 """Explicit training, validation, and epoch loops."""
+from pathlib import Path
+
 import torch
 from tqdm.auto import tqdm
 
@@ -84,8 +86,27 @@ def validate(model, loader, criterion, device, num_classes, cosine_weight=0.0):
     return metrics
 
 
-def fit(model, train_loader, validation_loader, criterion, optimizer, device, config):
+def fit(model, train_loader, validation_loader, criterion, optimizer, device, config,
+        result=None):
+    """Train for config["epochs"], optionally with best-weight saving and early stopping.
+
+    Both features are opt-in (save_best_weights, early_stopping_patience), so configs
+    that omit them train every epoch exactly as before. Returns the epoch history; if a
+    dict is passed as `result`, it is filled with best_epoch, best_checkpoint,
+    stopped_epoch and stopped_early.
+    """
     history = []
+    patience = config.get("early_stopping_patience")
+    min_delta = config.get("early_stopping_min_delta", 0.0)
+    best_checkpoint = None
+    if config.get("save_best_weights", False):
+        best_checkpoint = Path("outputs/checkpoints") / f"{config['run_name']}_best.pth"
+        best_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    best_accuracy = float("-inf")      # best epoch overall: drives the saved weights
+    best_epoch = 0
+    stop_reference = float("-inf")     # last gain larger than min_delta: drives the counter
+    epochs_without_improvement = 0
+    stopped_early = False
     cosine_weight = (
         config.get("cosine_weight", 1.0)
         if config.get("loss", "cross_entropy") == "combined" else 0.0
@@ -157,4 +178,35 @@ def fit(model, train_loader, validation_loader, criterion, optimizer, device, co
             if next_rate < learning_rate:
                 print(f"Learning rate reduced: {learning_rate:g} -> {next_rate:g} (next epoch)")
 
+        accuracy = validation_metrics["accuracy"]
+        # Any strict improvement becomes the saved "best" weights.
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            best_epoch = epoch + 1
+            if best_checkpoint is not None:
+                torch.save(model.state_dict(), best_checkpoint)
+                print(f"Saved best weights (epoch {best_epoch}, val accuracy {accuracy:.2f}%)")
+        # Only gains larger than min_delta reset the patience counter, so noise-level
+        # wiggles (1-2 validation images) cannot keep a plateaued run alive.
+        if accuracy > stop_reference + min_delta:
+            stop_reference = accuracy
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+        if patience is not None and epochs_without_improvement >= patience:
+            stopped_early = True
+            print(
+                f"Early stopping at epoch {epoch + 1}: no validation accuracy gain above "
+                f"{min_delta:g} for {patience} epochs "
+                f"(best {best_accuracy:.2f}% at epoch {best_epoch})"
+            )
+            break
+
+    if result is not None:
+        result.update(
+            best_epoch=best_epoch,
+            best_checkpoint=str(best_checkpoint) if best_checkpoint else None,
+            stopped_epoch=len(history),
+            stopped_early=stopped_early,
+        )
     return history

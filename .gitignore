@@ -16,3 +16,6 @@ mlartifacts/
 *.pt
 *.pth
 *.ckpt
+
+# CUB segmentation masks (downloaded separately, ~11.8k PNGs)
+src/data/CUB_200_2011/segmentations/

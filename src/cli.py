@@ -14,7 +14,7 @@ import yaml
 import mlflow
 
 # Existing project imports
-from src.data.dataset import make_loaders
+from src.data.dataset import check_image_source, make_loaders
 from src.models.bird_cnn import BirdCNN
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
 from src.models.bird_cnn_multidepth import BirdCNNMultiDepth
@@ -104,6 +104,8 @@ def main():
             f"Unsupported model. Choose one of: {supported_models}"
         )
 
+    check_image_source(config)  # bounding boxes and segmentation are mutually exclusive
+
     dropout2d = config.get("dropout2d", 0.0)
     if not math.isfinite(dropout2d) or not 0 <= dropout2d <= 1:
         raise ValueError("dropout2d must be between 0 and 1.")
@@ -134,6 +136,18 @@ def main():
         cosine_weight = config.get("cosine_weight", 1.0)
         if not math.isfinite(cosine_weight) or cosine_weight < 0:
             raise ValueError("cosine_weight must be finite and nonnegative.")
+
+        patience = config.get("early_stopping_patience")
+        if patience is not None and (
+            isinstance(patience, bool) or not isinstance(patience, int) or patience < 1
+        ):
+            raise ValueError("early_stopping_patience must be an integer >= 1.")
+        min_delta = config.get("early_stopping_min_delta", 0.0)
+        if isinstance(min_delta, bool) or not isinstance(min_delta, (int, float)) \
+                or not math.isfinite(min_delta) or min_delta < 0:
+            raise ValueError("early_stopping_min_delta must be a finite number >= 0.")
+        if not isinstance(config.get("save_best_weights", False), bool):
+            raise ValueError("save_best_weights must be true or false.")
 
     # 2. Set the PyTorch seed and select the device.
     torch.manual_seed(config["seed"])
@@ -341,8 +355,15 @@ def main():
                 "random_crop_probability": config.get("random_crop_probability", 0.0),
                 "random_crop_scale": str(config.get("random_crop_scale", [0.6, 1.0])),
                 "bbox_annotation_dir": config.get("bbox_annotation_dir", "data/CUB_200_2011"),
+                "use_segmentation": config.get("use_segmentation", False),
+                "segmentation_dir": config.get("segmentation_dir", "not_used"),
+                "segmentation_fill": str(config.get("segmentation_fill", "not_used")),
+                "early_stopping_patience": config.get("early_stopping_patience", "off"),
+                "early_stopping_min_delta": config.get("early_stopping_min_delta", "off"),
+                "save_best_weights": config.get("save_best_weights", False),
             })
 
+            fit_result = {}
             history = fit(
                 model,
                 train_loader,
@@ -351,6 +372,7 @@ def main():
                 optimizer,
                 device,
                 config,
+                result=fit_result,
             )
 
             mlflow.log_metrics({
@@ -358,10 +380,20 @@ def main():
                 "best_val_loss": min(row["validation"]["loss"] for row in history),
             })
 
-            # Existing teammate checkpoint saving.
-            weights_path = f"{config['run_name']}.pth"
-            torch.save(model.state_dict(), weights_path)
-            mlflow.log_artifact(weights_path, artifact_path="weights")
+            mlflow.log_metrics({
+                "best_epoch": fit_result["best_epoch"],
+                "stopped_epoch": fit_result["stopped_epoch"],
+                "stopped_early": int(fit_result["stopped_early"]),
+            })
+
+            if fit_result["best_checkpoint"] is not None:
+                # Upload only the best-validation-accuracy weights saved during training.
+                mlflow.log_artifact(fit_result["best_checkpoint"], artifact_path="weights")
+            else:
+                # Existing behaviour: upload the final-epoch weights.
+                weights_path = f"{config['run_name']}.pth"
+                torch.save(model.state_dict(), weights_path)
+                mlflow.log_artifact(weights_path, artifact_path="weights")
 
             # Existing teammate metric logging.
             for result in history:
