@@ -11,7 +11,7 @@ from torchvision.transforms.functional import rgb_to_grayscale
 from tqdm.auto import tqdm
 import yaml
 
-from src.data.dataset import make_loaders
+from src.data.dataset import check_image_source, make_loaders
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
 from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet
@@ -122,6 +122,7 @@ def main():
     loss_name = str(config.get("loss_function", "MAE")).upper()
     if loss_name not in ("MAE", "MSE"):
         raise ValueError("loss_function must be MAE or MSE.")
+    check_image_source(config)  # fail before downloading weights or data
 
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
@@ -232,7 +233,10 @@ def main():
             "weight_decay": config.get("weight_decay", 0.0),
             "loss": f"{loss_name.lower()}_normalized_ab" if color_space == "lab" else loss_name.lower(),
             "color_space": color_space,
-            "use_bounding_boxes": config["use_bounding_boxes"],
+            "use_bounding_boxes": config.get("use_bounding_boxes", False),
+            "use_segmentation": config.get("use_segmentation", False),
+            "segmentation_dir": config.get("segmentation_dir", "not_used"),
+            "segmentation_fill": str(config.get("segmentation_fill", "not_used")),
             "seed": config["seed"],
             "early_stopping_metric": f"validation_{loss_name.lower()}",
             "early_stopping_patience": early_stopping_patience,

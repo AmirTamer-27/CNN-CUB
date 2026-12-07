@@ -10,6 +10,7 @@ Pillow
 PyYAML
 tqdm
 mlflow
+kornia  # Lab color conversion, imported by the colorization trainer
 # Captioning task
 spacy
 pycocoevalcap

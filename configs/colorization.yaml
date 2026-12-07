@@ -24,8 +24,15 @@ checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_best.pth
 early_stopping_patience: 8
 early_stopping_min_delta: 0.0001
 
-use_bounding_boxes: true
+# Bird-only input: set exactly one of these to true (checked at startup).
+#   use_bounding_boxes -> crop to the bird box, background inside the box kept
+#   use_segmentation   -> paint background gray with the soft mask, then crop to the box
+use_bounding_boxes: false
+use_segmentation: true
+# Needed by both options: images.txt and bounding_boxes.txt live here.
 bbox_annotation_dir: src/data/CUB_200_2011
+segmentation_dir: src/data/CUB_200_2011/segmentations
+segmentation_fill: [128, 128, 128]
 
 horizontal_flip_probability: 0.0
 contrast_change_probability: 0.0

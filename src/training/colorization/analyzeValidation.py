@@ -1,6 +1,7 @@
 """Display random validation targets beside their reconstructed color images."""
 
 import argparse
+import ast
 import math
 from pathlib import Path
 import random
@@ -12,11 +13,29 @@ import torch
 from torchvision.transforms.functional import rgb_to_grayscale
 import yaml
 
-from src.data.dataset import make_loaders
+from src.data.dataset import check_image_source, make_loaders
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
 from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet
 from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
+
+
+def restore_image_source(config, params):
+    """Use the bird-only preprocessing the colorization run was trained with.
+
+    Runs logged before use_segmentation existed only used bounding boxes or full
+    images, so a missing value means False.
+    """
+    restored = dict(config)
+    for key in ("use_bounding_boxes", "use_segmentation"):
+        value = params.get(key, "false").lower()
+        if value not in ("true", "false"):
+            raise ValueError(f"Invalid {key} parameter in colorization run.")
+        restored[key] = value == "true"
+    if restored["use_segmentation"] and params.get("segmentation_fill", "not_used") != "not_used":
+        restored["segmentation_fill"] = ast.literal_eval(params["segmentation_fill"])
+    check_image_source(restored)
+    return restored
 
 
 def download_colorization_weights(run_id):
@@ -228,6 +247,11 @@ def main():
 
     print(f"Device: {device}")
     model = build_model(config, args.run_id, device)
+    # Validation images must be prepared exactly as during training, whatever the YAML says now.
+    run_params = MlflowClient(TRACKING_URI).get_run(args.run_id).data.params
+    config = restore_image_source(config, run_params)
+    print(f"Bounding boxes: {config['use_bounding_boxes']} | "
+          f"Segmentation: {config['use_segmentation']}")
     _, validation_loader, _ = make_loaders(config)
     samples = collect_random_samples(
         model,
