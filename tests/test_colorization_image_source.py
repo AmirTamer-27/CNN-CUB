@@ -1,5 +1,16 @@
 """Colorization analysis must prepare validation images like the run it analyzes."""
+import sys
+import types
 import unittest
+
+try:  # kornia is only needed for Lab runs; stub it so the RGB path can be tested alone
+    import kornia  # noqa: F401
+except ImportError:
+    kornia = types.ModuleType("kornia")
+    color = types.ModuleType("kornia.color")
+    color.lab_to_rgb = color.rgb_to_lab = lambda *args, **kwargs: None
+    kornia.color = color
+    sys.modules.update({"kornia": kornia, "kornia.color": color})
 
 from src.training.colorization.analyzeValidation import restore_image_source
 

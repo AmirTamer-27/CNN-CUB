@@ -14,13 +14,15 @@ def random_crop_image(image, scale):
     return image.crop((left, top, left + width, top + height))
 
 
-def resize_and_pad(image, size=320):
+def resize_and_pad(image, size=320, fill=(128, 128, 128), mode="RGB"):
     # LANCZOS resamples pixels while resizing; padding then fills unused space.
+    # Photos use gray padding. A bird mask (mode "L") uses fill=0 so padding counts as
+    # background, with exactly the same scaling and centering as its photo.
     return ImageOps.pad(
-        image.convert("RGB"),
+        image.convert(mode),
         size=(size, size),
         method=Image.Resampling.LANCZOS,
-        color=(128, 128, 128),
+        color=fill,
         centering=(0.5, 0.5),
     )
 

@@ -65,6 +65,36 @@ def segment_sample(sample, masks, boxes, fill):
     return {"image": crop_to_bird(image, boxes[name])}
 
 
+def mask_sample(sample, masks, boxes):
+    """Crop the sample's mask with the same bounding box used for its image."""
+    name = sample["file_name"]
+    with Image.open(masks[name]) as mask:
+        mask = mask.convert("L")
+    if mask.size != sample["image"].size:
+        raise ValueError(
+            f"Mask size {mask.size} does not match image size {sample['image'].size} "
+            f"for {name}."
+        )
+    return {"mask": crop_to_bird(mask, boxes[name])}
+
+
+def add_bird_masks(dataset, annotation_dir, segmentation_dir):
+    """Add a `mask` column: each soft mask cropped exactly like its bird crop.
+
+    Call this on the raw dataset, before the bird crop or segmentation step replaces
+    the image, so the mask and the original photo still share coordinates.
+    """
+    boxes = load_bounding_boxes(annotation_dir)
+    masks = load_segmentation_paths(annotation_dir, segmentation_dir)
+    missing = set(dataset["file_name"]) - set(masks)
+    if missing:
+        example = sorted(missing)[0]
+        raise ValueError(f"Missing masks for {len(missing)} images, including {example}.")
+    return dataset.map(
+        mask_sample, fn_kwargs={"masks": masks, "boxes": boxes}, desc="Cropping masks",
+    )
+
+
 def segment_dataset(dataset, annotation_dir, segmentation_dir, fill=(128, 128, 128)):
     """Preserve rows, order and labels while replacing images with masked bird crops."""
     fill = parse_fill(fill)

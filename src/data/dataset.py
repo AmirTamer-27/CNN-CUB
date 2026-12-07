@@ -1,9 +1,10 @@
 """Load the training source and create a repeatable validation split."""
 import torch
 from torch.utils.data import DataLoader
-from src.data.transforms import prepare_images
+from torchvision.transforms.functional import to_tensor
+from src.data.transforms import prepare_images, resize_and_pad
 from src.data.bounding_boxes import crop_dataset
-from src.data.segmentation import segment_dataset
+from src.data.segmentation import add_bird_masks, segment_dataset
 
 
 def check_image_source(config):
@@ -29,6 +30,47 @@ def isolate_bird(dataset, config):
     return dataset
 
 
+def split_train_validation(dataset, config):
+    """The one stratified 80/20 split shared by every loader, so validation images match."""
+    return dataset.train_test_split(
+        test_size=config["validation_fraction"],
+        stratify_by_column="label",
+        seed=config["seed"],
+    )
+
+
+def make_masked_validation_loader(config):
+    """Validation loader that also yields each image's bird mask, aligned pixel for pixel.
+
+    Uses the same bird preprocessing and the same split as make_loaders, plus a `mask`
+    tensor in [0, 1] (1 = bird) resized and padded like its image (padding = 0).
+    """
+    from datasets import load_dataset
+
+    annotation_dir = config.get("bbox_annotation_dir", "data/CUB_200_2011")
+    dataset = load_dataset(config["train_dataset"], split="train")
+    dataset = add_bird_masks(
+        dataset, annotation_dir,
+        config.get("segmentation_dir", f"{annotation_dir}/segmentations"),
+    )
+    dataset = isolate_bird(dataset, config)
+    validation = split_train_validation(dataset, config)["test"]
+
+    def prepare_validation(batch):
+        prepared = prepare_images(batch, image_size=config["image_size"])
+        prepared["mask"] = [
+            to_tensor(resize_and_pad(mask, size=config["image_size"], fill=0, mode="L"))
+            for mask in batch["mask"]
+        ]
+        return prepared
+
+    return DataLoader(
+        validation.with_transform(prepare_validation),
+        batch_size=config["batch_size"], shuffle=False, num_workers=2,
+        pin_memory=torch.cuda.is_available(), persistent_workers=True,
+    )
+
+
 def make_loaders(config):
     # Import here so loading CLI help never downloads or loads the dataset.
     from datasets import load_dataset
@@ -36,11 +78,7 @@ def make_loaders(config):
     full_train = isolate_bird(
         load_dataset(config["train_dataset"], split="train"), config,
     )
-    split = full_train.train_test_split(
-        test_size=config["validation_fraction"],
-        stratify_by_column="label",
-        seed=config["seed"],
-    )
+    split = split_train_validation(full_train, config)
     def prepare_train(batch):
         return prepare_images(
             batch,
