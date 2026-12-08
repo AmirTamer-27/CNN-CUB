@@ -1,4 +1,4 @@
-run_name: colorization_unet_MAE_partial_ycbcr_globalFusion_psnr
+run_name: colorization_unet_MAE_partial_ycbcr_globalFusion_plateau_psnr
 loss_function: MAE
 # rgb: predict R,G,B directly. ycbcr: keep the input gray as luma, predict only Cb/Cr.
 color_space: ycbcr
@@ -24,7 +24,7 @@ trainable_encoder_blocks:
   - block5
   - block6
 adapt_trainable_batch_norm: true
-checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_ycbcr_globalFusion_psnr_best.pth
+checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_ycbcr_globalFusion_plateau_psnr_best.pth
 
 # Where validation PSNR/MAE/MSE are measured. Training loss is unchanged (full image).
 #   full -> every pixel (what earlier runs logged)
@@ -37,10 +37,10 @@ early_stopping_patience: 10
 #   loss -> validation loss (MAE or MSE, as in older runs)
 #   psnr -> validation PSNR; min_delta is then in dB
 checkpoint_metric: psnr
-# none: constant learning rates. Set to plateau to multiply both learning rates by
-# lr_scheduler_factor after lr_scheduler_patience epochs without an improvement larger
-# than min_delta.
-lr_scheduler: none
+# plateau: multiply both learning rates by lr_scheduler_factor after
+# lr_scheduler_patience epochs without an improvement larger than min_delta.
+# (none: constant learning rates.)
+lr_scheduler: plateau
 lr_scheduler_factor: 0.5
 lr_scheduler_patience: 3
 early_stopping_min_delta: 0.02
