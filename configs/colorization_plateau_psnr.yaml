@@ -1,0 +1,66 @@
+run_name: colorization_unet_MAE_partial_ycbcr_plateau_psnr
+loss_function: MAE
+# rgb: predict R,G,B directly. ycbcr: keep the input gray as luma, predict only Cb/Cr.
+color_space: ycbcr
+# unet: plain decoder. global_fusion: mix the encoder's whole-image summary into every
+# bottleneck position before decoding (see configs/colorization_global_fusion.yaml).
+architecture: unet
+model: bird_cnn_delayed_pooling
+num_classes: 200
+dropout: 0.3
+dropout2d: 0.0
+
+train_dataset: Multimodal-Fatima/CUB_train
+image_size: 320
+validation_fraction: 0.2
+seed: 42
+batch_size: 32
+epochs: 80
+
+decoder_learning_rate: 0.001
+encoder_learning_rate: 0.00008
+weight_decay: 0.0001
+trainable_encoder_blocks:
+  - block5
+  - block6
+adapt_trainable_batch_norm: true
+checkpoint_path: outputs/checkpoints/colorization_MAE_blocks5_6_ycbcr_plateau_psnr_best.pth
+
+# Where validation PSNR/MAE/MSE are measured. Training loss is unchanged (full image).
+#   full -> every pixel (what earlier runs logged)
+#   bird -> bird pixels only, weighted by the soft mask; also logs validation_full_psnr
+#           and validation_background_psnr. Checkpoint choice and early stopping follow it.
+validation_region: full
+
+early_stopping_patience: 10
+# One score drives checkpoint saving, early stopping and the LR scheduler.
+#   loss -> validation loss (MAE or MSE, as in older runs)
+#   psnr -> validation PSNR; min_delta is then in dB
+checkpoint_metric: psnr
+# plateau: multiply both learning rates by lr_scheduler_factor after
+# lr_scheduler_patience epochs without an improvement larger than min_delta.
+lr_scheduler: plateau
+lr_scheduler_factor: 0.5
+lr_scheduler_patience: 3
+early_stopping_min_delta: 0.02
+
+# Bird-only input: set exactly one of these to true (checked at startup).
+#   use_bounding_boxes -> crop to the bird box, background inside the box kept
+#   use_segmentation   -> paint background gray with the soft mask, then crop to the box
+use_bounding_boxes: true
+use_segmentation: false
+# Needed by both options: images.txt and bounding_boxes.txt live here.
+bbox_annotation_dir: src/data/CUB_200_2011
+segmentation_dir: src/data/CUB_200_2011/segmentations
+segmentation_fill: [128, 128, 128]
+
+horizontal_flip_probability: 0.0
+contrast_change_probability: 0.0
+contrast_strength: 0.0
+brightness_change_probability: 0.0
+brightness_strength: 0.0
+cutout_probability: 0.0
+cutout_min_fraction: 0.25
+cutout_max_fraction: 0.30
+random_crop_probability: 0.0
+random_crop_scale: [1.0, 1.0]

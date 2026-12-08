@@ -82,16 +82,20 @@ def check_encoder_match(colorization_params, encoder_run_id):
         )
 
 
-def checkpoint_epoch_psnr(loss_name, loss_history, psnr_history):
-    """Logged PSNR at the epoch whose validation loss was best (the saved checkpoint).
+def checkpoint_epoch_psnr(loss_name, loss_history, psnr_history, checkpoint_metric="loss"):
+    """Logged PSNR at the epoch that was saved as the checkpoint.
 
-    Histories are lists of (step, value). The trainer saves the checkpoint at the best
-    validation MAE or MSE, which is not always the epoch with the best PSNR.
+    Histories are lists of (step, value). Runs with checkpoint_metric "loss" (the
+    default) saved the best validation MAE or MSE, which is not always the epoch with the
+    best PSNR; runs with "psnr" saved the best-PSNR epoch.
     """
     losses = {step: value for step, value in loss_history}
     psnrs = {step: value for step, value in psnr_history}
     common = [step for step in losses if step in psnrs]
     if not common:
         return None
-    best_step = min(common, key=lambda step: losses[step])
+    if checkpoint_metric == "psnr":
+        best_step = max(common, key=lambda step: psnrs[step])
+    else:
+        best_step = min(common, key=lambda step: losses[step])
     return best_step, psnrs[best_step]

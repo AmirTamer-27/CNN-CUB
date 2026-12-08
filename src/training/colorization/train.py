@@ -19,6 +19,9 @@ from src.models.colorization_global_fusion_unet import (
     BirdGlobalFusionUNet, BirdGlobalFusionYCbCrUNet,
 )
 from src.models.colorization_unet import BirdColorizationUNet, BirdYCbCrUNet
+from src.training.colorization.monitor import (
+    CHECKPOINT_METRICS, ProgressMonitor, build_lr_scheduler,
+)
 
 COLOR_SPACES = {"rgb": BirdColorizationUNet, "ycbcr": BirdYCbCrUNet}
 MODEL_CLASSES = {
@@ -157,6 +160,9 @@ def main():
     if loss_name not in ("MAE", "MSE"):
         raise ValueError("loss_function must be MAE or MSE.")
     check_image_source(config)  # fail before downloading weights or data
+    checkpoint_metric = config.get("checkpoint_metric", "loss")
+    if checkpoint_metric not in CHECKPOINT_METRICS:
+        raise ValueError("checkpoint_metric must be 'loss' or 'psnr'.")
     validation_region = config.get("validation_region", "full")
     if validation_region not in ("full", "bird"):
         raise ValueError("validation_region must be 'full' or 'bird'.")
@@ -248,10 +254,14 @@ def main():
     best_validation_psnr = 0.0
     best_validation_loss = float("inf")
     best_validation_mse = float("inf")
-    early_stopping_best_loss = float("inf")
-    epochs_without_improvement = 0
+    checkpoint_scores = {}
     early_stopping_patience = config["early_stopping_patience"]
     early_stopping_min_delta = config["early_stopping_min_delta"]
+    # With checkpoint_metric: psnr the min_delta is in dB; with loss it is in loss units.
+    monitor = ProgressMonitor(
+        checkpoint_metric, early_stopping_min_delta, early_stopping_patience
+    )
+    scheduler = build_lr_scheduler(optimizer, config, early_stopping_min_delta)
 
     mlflow.set_tracking_uri(TRACKING_URI)
     mlflow.set_experiment("bird-colorization")
@@ -279,7 +289,14 @@ def main():
             "segmentation_fill": str(config.get("segmentation_fill", "not_used")),
             "seed": config["seed"],
             "validation_region": validation_region,
-            "early_stopping_metric": f"validation_{loss_name.lower()}",
+            "checkpoint_metric": checkpoint_metric,
+            "early_stopping_metric": (
+                "validation_psnr" if checkpoint_metric == "psnr"
+                else f"validation_{loss_name.lower()}"
+            ),
+            "lr_scheduler": config.get("lr_scheduler", "none"),
+            "lr_scheduler_factor": config.get("lr_scheduler_factor", "not_used"),
+            "lr_scheduler_patience": config.get("lr_scheduler_patience", "not_used"),
             "early_stopping_patience": early_stopping_patience,
             "early_stopping_min_delta": early_stopping_min_delta,
         })
@@ -304,7 +321,8 @@ def main():
                     model, validation_loader, device
                 )
 
-            # Checkpoint choice and early stopping follow the chosen validation region.
+            # Checkpointing, early stopping and the LR scheduler all follow the same
+            # score (checkpoint_metric) in the chosen validation region.
             validation_loss = validation_mse if loss_name == "MSE" else validation_mae
 
             print(
@@ -322,13 +340,22 @@ def main():
                     "validation_mae": validation_mae,
                     "validation_mse": validation_mse,
                     "validation_psnr": validation_psnr,
+                    "decoder_lr": optimizer.param_groups[0]["lr"],
+                    **({"encoder_lr": optimizer.param_groups[1]["lr"]}
+                       if len(optimizer.param_groups) > 1 else {}),
                     **region_metrics,
                 },
                 step=epoch + 1,
             )
 
-            if validation_loss < best_validation_loss:
+            decision = monitor.update(epoch + 1, validation_loss, validation_psnr)
+            if decision["save"]:
                 best_validation_loss = validation_loss
+                checkpoint_scores = {
+                    "checkpoint_validation_mae": validation_mae,
+                    "checkpoint_validation_mse": validation_mse,
+                    "checkpoint_validation_psnr": validation_psnr,
+                }
                 save_colorization_weights(model, checkpoint_path)
                 print(f"Best colorization checkpoint saved: {checkpoint_path}")
 
@@ -336,19 +363,22 @@ def main():
             best_validation_mse = min(best_validation_mse, validation_mse)
             best_validation_psnr = max(best_validation_psnr, validation_psnr)
 
-            improvement = early_stopping_best_loss - validation_loss
+            if scheduler is not None:
+                learning_rates_before = [g["lr"] for g in optimizer.param_groups]
+                scheduler.step(decision["score"])
+                learning_rates_after = [g["lr"] for g in optimizer.param_groups]
+                if learning_rates_after != learning_rates_before:
+                    print(
+                        "Learning rates halved: "
+                        + ", ".join(f"{lr:.2e}" for lr in learning_rates_after)
+                    )
 
-            if improvement > early_stopping_min_delta:
-                early_stopping_best_loss = validation_loss
-                epochs_without_improvement = 0
-            else:
-                epochs_without_improvement += 1
+            if not decision["improved"]:
                 print(
                     "Epochs without sufficient improvement: "
-                    f"{epochs_without_improvement}/{early_stopping_patience}"
+                    f"{monitor.epochs_without_improvement}/{early_stopping_patience}"
                 )
-
-                if epochs_without_improvement >= early_stopping_patience:
+                if decision["stop"]:
                     print("Early stopping triggered.")
                     break
 
@@ -356,6 +386,9 @@ def main():
         mlflow.log_metric("best_validation_mse", best_validation_mse)
         mlflow.log_metric("best_validation_mae", best_validation_mae)
         mlflow.log_metric("best_validation_psnr", best_validation_psnr)
+        # Scores of the epoch whose weights were actually saved.
+        mlflow.log_metric("best_epoch", monitor.best_epoch)
+        mlflow.log_metrics(checkpoint_scores)
         mlflow.log_artifact(str(checkpoint_path), artifact_path="checkpoints")
 
 

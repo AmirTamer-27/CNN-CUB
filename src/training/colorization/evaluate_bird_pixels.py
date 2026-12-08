@@ -48,6 +48,7 @@ def sanity_check(client, run_id, params, results):
             loss,
             [(m.step, m.value) for m in client.get_metric_history(run_id, f"validation_{loss}")],
             [(m.step, m.value) for m in client.get_metric_history(run_id, "validation_psnr")],
+            params.get("checkpoint_metric", "loss"),
         )
     except Exception as error:  # metric names can differ in old runs; never block the report
         print(f"Sanity check skipped: {error}")
