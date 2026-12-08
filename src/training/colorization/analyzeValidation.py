@@ -16,6 +16,9 @@ import yaml
 from src.data.dataset import check_image_source, make_loaders
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
+from src.models.colorization_global_fusion_unet import (
+    BirdGlobalFusionUNet, BirdGlobalFusionYCbCrUNet,
+)
 from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet, BirdYCbCrUNet
 from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
 
@@ -74,7 +77,14 @@ def download_colorization_weights(run_id):
     )
 
 
+def read_architecture(run_id):
+    """Architecture the run trained with; runs logged before the switch existed are plain U-Nets."""
+    mlflow.set_tracking_uri(TRACKING_URI)
+    return MlflowClient().get_run(run_id).data.params.get("architecture", "unet")
+
+
 def build_model(config, colorization_run_id, device):
+    architecture = read_architecture(colorization_run_id)
     checkpoint_path, encoder_run_id, encoder_artifact, color_space = download_colorization_weights(
         colorization_run_id
     )
@@ -98,13 +108,15 @@ def build_model(config, colorization_run_id, device):
     )
 
     model_classes = {  # "lab" is kept only to load runs trained before it was removed
-        "rgb": BirdColorizationUNet,
-        "ycbcr": BirdYCbCrUNet,
-        "lab": BirdLabRegressionUNet,
+        ("unet", "rgb"): BirdColorizationUNet,
+        ("unet", "ycbcr"): BirdYCbCrUNet,
+        ("unet", "lab"): BirdLabRegressionUNet,
+        ("global_fusion", "rgb"): BirdGlobalFusionUNet,
+        ("global_fusion", "ycbcr"): BirdGlobalFusionYCbCrUNet,
     }
-    if color_space not in model_classes:
-        raise ValueError(f"Unsupported color space: {color_space}")
-    model_class = model_classes[color_space]
+    if (architecture, color_space) not in model_classes:
+        raise ValueError(f"Unsupported model: {architecture} / {color_space}")
+    model_class = model_classes[(architecture, color_space)]
     model = model_class(
         encoder=encoder,
         trainable_encoder_blocks=[],

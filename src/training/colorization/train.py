@@ -15,9 +15,19 @@ from src.data.dataset import check_image_source, make_loaders, make_masked_valid
 from src.evaluation.colorization_metrics import MaskedErrorAccumulator
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
+from src.models.colorization_global_fusion_unet import (
+    BirdGlobalFusionUNet, BirdGlobalFusionYCbCrUNet,
+)
 from src.models.colorization_unet import BirdColorizationUNet, BirdYCbCrUNet
 
 COLOR_SPACES = {"rgb": BirdColorizationUNet, "ycbcr": BirdYCbCrUNet}
+MODEL_CLASSES = {
+    ("unet", "rgb"): BirdColorizationUNet,
+    ("unet", "ycbcr"): BirdYCbCrUNet,
+    ("global_fusion", "rgb"): BirdGlobalFusionUNet,
+    ("global_fusion", "ycbcr"): BirdGlobalFusionYCbCrUNet,
+}
+ARCHITECTURES = ("unet", "global_fusion")
 
 
 def train_one_epoch(model, loader, criterion, optimizer, device):
@@ -139,6 +149,9 @@ def main():
     color_space = config.get("color_space", "rgb")
     if color_space not in COLOR_SPACES:
         raise ValueError("color_space must be 'rgb' or 'ycbcr'.")
+    architecture = config.get("architecture", "unet")
+    if architecture not in ARCHITECTURES:
+        raise ValueError("architecture must be 'unet' or 'global_fusion'.")
 
     loss_name = str(config.get("loss_function", "MAE")).upper()
     if loss_name not in ("MAE", "MSE"):
@@ -174,7 +187,7 @@ def main():
         torch.load(weights_path, map_location="cpu", weights_only=True)
     )
 
-    model = COLOR_SPACES[color_space](
+    model = MODEL_CLASSES[(architecture, color_space)](
         encoder=encoder,
         trainable_encoder_blocks=config.get("trainable_encoder_blocks", []),
         adapt_trainable_batch_norm=config.get(
@@ -259,6 +272,7 @@ def main():
             "weight_decay": config.get("weight_decay", 0.0),
             "loss": loss_name.lower(),
             "color_space": color_space,
+            "architecture": architecture,
             "use_bounding_boxes": config.get("use_bounding_boxes", False),
             "use_segmentation": config.get("use_segmentation", False),
             "segmentation_dir": config.get("segmentation_dir", "not_used"),

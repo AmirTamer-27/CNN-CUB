@@ -1,8 +1,16 @@
 # Colorization Experiments Log
 
-All runs below use the **previous Phase 1 encoder**: the scratch-trained `bird_cnn_delayed_pooling` classifier trained on bounding-box bird crops. Colorization uses the same bird crops at 320×320 with the stratified 80/20 split (seed 42). The input is the grayscale image repeated to 3 channels, except in the Lab runs.
+Runs 1–8 use the **previous Phase 1 encoder**: the scratch-trained `bird_cnn_delayed_pooling` classifier trained on bounding-box bird crops. Colorization uses the same bird crops at 320×320 with the stratified 80/20 split (seed 42). The input is the grayscale image repeated to 3 channels, except in the Lab runs.
+
+Runs 9–12 add two changes, each covered in its own section below:
+- a **segmentation-trained encoder** and segmented input images (background painted gray), and
+- a **YCbCr output mode** that keeps the input lightness and predicts only color.
 
 **Metric.** Validation PSNR = `10·log10(1 / MSE)`, where MSE is computed over **all validation pixels at once**, in RGB, with values in [0, 1]. Higher is better. The best epoch's value is reported, and each configuration was run once.
+
+There are two PSNR regions, and they must not be mixed in one comparison:
+- **Full PSNR:** every pixel of the 320×320 image. This is what runs 1–8 logged.
+- **Bird PSNR:** only bird pixels, each pixel weighted by the soft segmentation mask (alpha). The background gets weight `1 − alpha`. Computed by `evaluate_bird_pixels.py`, or during training with `validation_region: bird`.
 
 ## Results summary
 
@@ -15,9 +23,21 @@ All runs below use the **previous Phase 1 encoder**: the scratch-trained `bird_c
 | 5 | Lab continuous regression (predict a/b, keep L) | Normalized a/b | Frozen | 22.35 (22.349) |
 | 6 | U-Net, MSE loss | RGB, MSE | Frozen | 22.54 |
 | 7 | U-Net, MSE loss | RGB, MSE | Blocks 5–6 unfrozen | 22.73 |
-| 8 | U-Net, MSE loss (current `configs/colorization.yaml`) | RGB, MSE | Blocks 4–6 unfrozen | *not run yet* |
+| 8 | U-Net, MSE loss | RGB, MSE | Blocks 4–6 unfrozen | *not run* |
 
-The best result so far is **#2, RGB U-Net with MAE loss and blocks 5–6 unfrozen, at 22.79 dB**.
+**New encoder and output-mode runs.** All use MAE loss and blocks 5–6 unfrozen with adapted BatchNorm, the #2 setup.
+
+| # | Input images | Encoder | Output | Full PSNR | Bird PSNR | Bird gain over gray input |
+|---|---|---|---|---|---|---|
+| 2 | Bbox crops | Old (bbox) | RGB | 22.79 logged / 22.95 re-scored | 21.64 | +1.13 |
+| 9 | Segmented | Segmentation | RGB | 27.24 (inflated, see §9) | 21.82 | +0.88 |
+| 10 | Bbox crops | Old (bbox) | **YCbCr** | 22.95 | `[TODO]` | `[TODO]` |
+| 11 | Segmented | Segmentation | **YCbCr** | `[TODO]` | `[TODO]` (best seen 22.25 at epoch 8) | `[TODO]` |
+| 12 | Bbox crops | Segmentation | YCbCr | *proposed* | | |
+
+Background PSNR for #9 was 39.75 dB. Bird and gain columns for #10–11 come from `evaluate_bird_pixels.py` on each run's saved checkpoint.
+
+The best full-image result is **#10, YCbCr on bbox crops, at 22.95 dB**. Whether it actually beats #2 depends on the reproduction issue described in §10.
 
 > **How to read the gaps.** Most differences are 0.05–0.25 dB from single runs. We have not measured how much PSNR moves between two runs that differ only in random seed. Until we do, gaps below about 0.1–0.15 dB (e.g. #2 vs #7, #4 vs #6) should be treated as *possibly noise*, not as evidence that one setup is better.
 
@@ -70,6 +90,70 @@ The best result so far is **#2, RGB U-Net with MAE loss and blocks 5–6 unfroze
 
 **Result.** Frozen: 22.54 dB (MAE gave 22.63). Blocks 5–6 unfrozen: 22.73 dB (MAE gave 22.79). MSE did **not** beat MAE, even though it is aligned with the metric. With single runs, the 0.06–0.09 dB gap may be noise.
 
+## 9. Segmentation-trained encoder
+
+**Why we tried it.** The colorization encoder is the Phase 1 classifier. A bbox crop still contains branches, sky and water, so part of what the classifier learns is background context. CUB ships a soft segmentation mask for every image. Training the classifier on images with the background removed should force its features onto the bird itself, and those features should transfer better to coloring the bird.
+
+**How the images are built.** Each mask is a grayscale PNG with values 0–255, read as `alpha` in [0, 1] (1 = bird). Each pixel is blended as `alpha·image + (1 − alpha)·gray(128)`, so the background becomes flat gray and soft edges fade smoothly. The result is then cropped to the bounding box and resized and padded to 320×320 as before (`src/data/segmentation.py`). Only one of `use_bounding_boxes` or `use_segmentation` may be true, and the code checks this at startup.
+
+**Classification result.** The segmentation encoder gained about **7–8 percentage points** of validation accuracy over the bbox encoder: `[TODO: old val acc]` → `[TODO: new val acc]` (run `3a28d79b14ff4661a6f553ea9fa7c0ca`). It used the best bbox random-search hyperparameters, early stopping (patience 15, min_delta 0.2), and kept the best checkpoint.
+
+**Colorization result (#9, RGB, MAE, blocks 5–6).** The run logged **27.24 dB** full PSNR, which looked like a jump of more than 4 dB over #2. It was not one:
+
+| Run | Full PSNR | Bird PSNR | Background PSNR | Bird gain over gray input |
+|---|---|---|---|---|
+| #2 old encoder, bbox crops | 22.95 (re-scored) | 21.64 | — | +1.13 |
+| #9 segmentation encoder, segmented images | 27.24 | 21.82 | 39.75 | +0.88 |
+
+- **Why full PSNR was inflated.** In segmented images the background is the same flat gray in both the input and the target. The model only has to output gray there, which it learns almost immediately, so background pixels have near-zero error (39.75 dB). Because PSNR averages MSE over all pixels first, a large block of near-perfect pixels pulls the full-image number far up. The 27 dB measures the background, not the colorization.
+- **Bird PSNR is the fair comparison.** On bird pixels the two runs are 21.82 vs 21.64 dB, a **+0.18 dB** difference. This is within the range we suspect is single-run noise.
+- **The gain over gray input moved the other way (+0.88 vs +1.13).** The "gray input" baseline scores the raw grayscale image against the color target, so it measures how hard the pixels are before the model does anything. It differs between the two runs (about 20.94 vs 20.51 dB) because soft mask edges blend background gray into the outermost bird pixels, which makes them easier. So part of #9's higher bird PSNR comes from easier pixels, not a better model. Measured as improvement over its own starting point, the segmentation run improved *less*.
+
+**Conclusion.** The segmentation encoder clearly improved **classification**. It did **not** show a clear improvement in **colorization** of the bird. A plausible reason is that classification and colorization need different information: the classifier needs features that tell species apart, while colorization needs per-pixel color cues, and removing the background does not add those.
+
+**Lesson for evaluation.** Any run whose background differs in difficulty, such as gray-filled versus natural, can only be compared on bird PSNR. We added `validation_region: bird` to training so checkpoint selection and early stopping can follow bird PSNR. It also logs full and background PSNR every epoch.
+
+## 10. YCbCr output mode (replaces Lab)
+
+**Idea.** Same goal as Lab (§5): the grayscale input already contains the image's lightness, so the model should not have to predict it and should not be able to damage it. The model predicts only the two color channels, and lightness is copied from the input.
+
+**How it works** (`BirdYCbCrUNet`, `color_space: ycbcr`):
+- YCbCr splits a pixel into **Y** (luma, lightness) and **Cb / Cr** (blue-difference and red-difference color). It is a **linear** transform of RGB.
+- The luma weights are `Y = 0.2989·R + 0.587·G + 0.114·B`, the same weights `rgb_to_grayscale` uses to build the encoder input. So **Y is exactly the input gray channel**, with no approximation.
+- The decoder outputs 2 channels, mapped through `0.5·tanh(·)` to Cb, Cr ∈ (−0.5, 0.5), the range real images occupy. At initialization the output is near 0, which means no color, so the model starts from the gray image instead of a random one.
+- RGB is rebuilt with red and blue from the chroma, and green solved from the luma equation. The output's luma therefore equals the input luma exactly, so lightness cannot drift.
+- **The loss and PSNR are both computed in RGB**, exactly as in the RGB runs. The output is clamped to [0, 1] only for evaluation. During training it stays unclamped, so out-of-range pixels still get a gradient pushing them back.
+
+**Why it should beat Lab.** Lab lost to RGB (22.35 vs 22.63 frozen) because of three problems, and YCbCr removes all three:
+
+| Problem | Lab run (#5) | YCbCr |
+|---|---|---|
+| **What the encoder sees** | `L/100`: L* is a cube-root curve of luminance, a different distribution from the `rgb_to_grayscale` images the encoder was trained on. The frozen encoder and its BatchNorm statistics saw shifted inputs. | The same `rgb_to_grayscale` input as every RGB run. No input shift. |
+| **What the loss measures** | Error on normalized a/b. PSNR is measured in RGB after a nonlinear conversion, so the a/b-optimal prediction is not the RGB-MSE-optimal one. | Loss in RGB, the same space as PSNR. Training optimizes what is reported. |
+| **Conversion behavior** | Nonlinear Lab→RGB with gamma curves. Many a/b pairs fall outside the RGB gamut and get clamped, which hides errors and distorts gradients. | Linear: a chroma error maps to an RGB error by a fixed scale. Gradients pass through cleanly. |
+
+YCbCr keeps the one benefit Lab offered, that lightness is never predicted, without these costs. The averaging problem remains: hedging between blue and yellow chroma still gives near-zero chroma, which is gray. YCbCr protects lightness, not saturation.
+
+**Results.**
+- **#10 (bbox crops, old encoder): 22.95 dB full PSNR**, versus 22.79 logged for the same setup in RGB (#2), so **+0.16 dB**. Bird PSNR: `[TODO]`.
+- **#11 (segmented, segmentation encoder):** final bird PSNR `[TODO]`. During training, bird PSNR swung between 21.67 and 22.25 dB from one epoch to the next.
+
+**Caution about the +0.16 dB.** When `evaluate_bird_pixels.py` re-scored the saved #2 RGB checkpoint, its full PSNR came out at **22.95 dB, not the 22.79 logged during training**. That 0.17 dB discrepancy is still unexplained. A `--cross-check` run is pending. If 22.95 is the correct figure for #2, then YCbCr **ties** RGB rather than beating it. The fair comparison is to re-score #10 with the same tool and compare both re-scored numbers, both full and bird.
+
+**Checkpoint-selection caveat found during #11.** The checkpoint is chosen by the lowest validation loss, which is **MAE** for MAE runs, not by the highest PSNR. In #11, epoch 8 had the best PSNR (22.25) but MAE 0.0415, while epoch 9 had MAE 0.0414 but PSNR 21.88. The saved weights were therefore epoch 9's. MLflow's `best_validation_psnr` is the maximum over epochs and does **not** necessarily belong to the saved checkpoint. Option under consideration: a `checkpoint_metric: psnr` setting.
+
+## Current decision: segmented images vs bbox crops
+
+| | Bbox crops, full PSNR | Segmented images, bird PSNR |
+|---|---|---|
+| Comparable with runs 1–8 | Yes, same data and metric | No. Only #2 and #9 have bird PSNR so far. |
+| What the number measures | Bird **plus** the natural background inside the box | The bird only |
+| Comparable with published results | Closer. Papers report full-image PSNR on natural images. | No standard equivalent |
+| Inflation risk | Some, because sky and plain backgrounds are easy | None for bird PSNR. Full PSNR is meaningless here. |
+| Colorization gain shown so far | — | +0.18 dB bird PSNR from the new encoder, likely noise |
+
+**Leaning:** continue on **bbox crops with full PSNR as the main metric**, because most experiments and the best results already use that setup. Report **bird PSNR as a secondary metric** for the final models using `evaluate_bird_pixels.py`, which also works on bbox runs. That covers the "the background inflates PSNR" question in the discussion without switching pipelines. Final decision: `[TODO]`.
+
 ## MAE vs MSE: how they shape optimization here
 
 Take one pixel whose grayscale pattern is shared by blue birds (target `b`) and yellow birds (target `y`). In each RGB channel:
@@ -105,22 +189,25 @@ The Milestone 2 deadline is **18 Dec**, and captioning shares it. Colorization i
 
 1. **Lock in the evaluation (cheap, high value for the report).**
    - Add **SSIM** (structure) and a **colorfulness** score (Hasler–Süsstrunk) next to PSNR and MAE. This makes the PSNR-vs-vividness trade-off measurable instead of only described.
-   - Add **bird-only PSNR**, using the segmentation masks. Gray backgrounds are easy to predict and inflate full-image PSNR.
-   - Rerun the best config (#2) with a second seed to estimate the noise floor.
+   - ~~Add **bird-only PSNR**~~ **Done:** `evaluate_bird_pixels.py` and `validation_region: bird`.
+   - Rerun the best config (now #10) with a second seed to estimate the noise floor. Most of the gaps we are deciding on (+0.16, +0.18 dB) are smaller than the epoch-to-epoch swing seen in #11.
+   - Resolve the 22.79 vs 22.95 reproduction mismatch for #2 before claiming YCbCr beats RGB.
 2. **Cheap PSNR gains on the RGB MAE model.**
    - **Flip test-time augmentation:** average the predictions for the image and its mirror. This reduces variance and usually adds a little PSNR, with no retraining.
-   - Run **#8** (blocks 4–6 unfrozen). Prefer **MAE** for it, since MAE was at least as good.
+   - Run **#8** (blocks 4–6 unfrozen), now on top of YCbCr. Prefer **MAE**, since MAE was at least as good.
 3. **Better encoder features.**
-   - Use the segmentation-trained encoder if its classification accuracy improves.
+   - ~~Use the segmentation-trained encoder~~ **Tried (#9, #11):** better classification, no clear colorization gain. Remaining test: segmentation encoder on **bbox crops** (#12). Note that it would then see backgrounds it never trained on.
    - Separately, consider fine-tuning the encoder on **grayscale** classification. That removes the color-to-gray input shift at its source.
    - Change one thing at a time so each gain can be attributed to its cause.
 4. **Benchmarking (5% of the grade).** Run an open-source colorizer, such as Zhang et al.'s pretrained ECCV16/SIGGRAPH17 models, on the **same validation split**. Report the same metrics and explain the differences, for example vivid methods scoring lower on PSNR.
-5. **Optional, only if time remains.** Fix the Lab run by computing the loss in RGB through a differentiable Lab→RGB conversion and unfreezing BatchNorm. This tests whether the loss/metric mismatch explains its 22.35 dB.
+5. ~~Fix the Lab run~~ **Superseded by YCbCr (§10),** which removes the same problems more simply. Lab training was removed from the code. Old Lab runs can still be loaded for analysis.
 
 ## Open items
 
-- **Experiment #8** (MSE, blocks 4–6 unfrozen, the current config) has not been run.
-- **Name mismatch:** `checkpoint_path` in `configs/colorization.yaml` says `blocks5_6` while `run_name` says `blocks4_5_6`.
+- **Experiment #8** (blocks 4–6 unfrozen) has not been run.
+- **Reproduction mismatch:** #2 logged 22.79 dB but re-scored at 22.95 dB. A `--cross-check` run is pending.
+- **Checkpoint metric:** checkpoints are chosen by lowest MAE, not highest PSNR (§10).
+- **Missing numbers:** classification accuracies (§9), and #10 and #11 bird PSNR and gain (§10).
 - **GAN trainer:** `validate()` return-value mismatch, as noted in section 4.
 - **Run-to-run noise:** not measured.
 - **Second metric:** the brief requires more than one metric per task. We have PSNR and MAE; SSIM and a colorfulness score would cover structure and vividness.

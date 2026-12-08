@@ -2,6 +2,9 @@ run_name: colorization_unet_MAE_partial_improvedEncoder_ycbcr
 loss_function: MAE
 # rgb: predict R,G,B directly. ycbcr: keep the input gray as luma, predict only Cb/Cr.
 color_space: ycbcr
+# unet: plain decoder. global_fusion: mix the encoder's whole-image summary into every
+# bottleneck position before decoding (see configs/colorization_global_fusion.yaml).
+architecture: unet
 model: bird_cnn_delayed_pooling
 num_classes: 200
 dropout: 0.3
