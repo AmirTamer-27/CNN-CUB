@@ -19,11 +19,11 @@ from functools import partial
 
 import torch
 from PIL import Image
-from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
-from torchvision import transforms
 
 from src.captioning.vocab import Vocabulary, make_tokenizer, split_captions
+from src.data.dataset import isolate_bird, split_train_validation
+from src.data.transforms import prepare_images
 
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
@@ -37,24 +37,36 @@ def image_to_bytes(value):
 
 
 def build_transforms(config, training):
-    """Evaluation resizes only. Training optionally crops, flips and jitters."""
-    size = config["image_size"]
+    """Match src.data.transforms.prepare_images so the frozen encoder sees identical inputs."""
+    image_size = config["image_size"]
     if not training or not config.get("augment", True):
-        return transforms.Compose([
-            transforms.Resize((size, size)),
-            transforms.ToTensor(),
-            transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-        ])
+        def transform(image):
+            return prepare_images(
+                {"image": [image], "label": [0]},
+                image_size=image_size,
+            )["image"][0]
 
-    steps = [transforms.Resize((config.get("resize_before_crop", int(size * 1.15)),) * 2),
-             transforms.RandomCrop(size)]
-    if config.get("horizontal_flip_probability", 0.5) > 0:
-        steps.append(transforms.RandomHorizontalFlip(config.get("horizontal_flip_probability", 0.5)))
-    jitter = config.get("color_jitter_strength", 0.0)
-    if jitter > 0:
-        steps.append(transforms.ColorJitter(jitter, jitter, jitter))
-    steps += [transforms.ToTensor(), transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD)]
-    return transforms.Compose(steps)
+        return transform
+
+    crop_scale = tuple(config.get("random_crop_scale", (0.6, 1.0)))
+
+    def transform(image):
+        return prepare_images(
+            {"image": [image], "label": [0]},
+            image_size=image_size,
+            flip_probability=config.get("horizontal_flip_probability", 0.0),
+            contrast_probability=config.get("contrast_change_probability", 0.0),
+            contrast_strength=config.get("contrast_strength", 0.2),
+            brightness_probability=config.get("brightness_change_probability", 0.0),
+            brightness_strength=config.get("brightness_strength", 0.2),
+            cutout_probability=config.get("cutout_probability", 0.0),
+            cutout_min_fraction=config.get("cutout_min_fraction", 0.25),
+            cutout_max_fraction=config.get("cutout_max_fraction", 0.30),
+            random_crop_probability=config.get("random_crop_probability", 0.0),
+            random_crop_scale=crop_scale,
+        )["image"][0]
+
+    return transform
 
 
 class CUBCaptionDataset(Dataset):
@@ -98,7 +110,10 @@ class CUBCaptionDataset(Dataset):
 
     def __getitem__(self, index):
         raw = self.frame.iloc[index]["image"]
-        image = Image.open(io.BytesIO(image_to_bytes(raw))).convert("RGB")
+        if isinstance(raw, Image.Image):
+            image = raw.convert("RGB")
+        else:
+            image = Image.open(io.BytesIO(image_to_bytes(raw))).convert("RGB")
         image = self.image_transform(image)
         if self.training:
             caption = self.captions[index][random.choice(self.caption_pools[index])]
@@ -116,7 +131,7 @@ def collate_captions(batch, pad_id):
 
 
 def make_caption_loaders(config, select_captions=True):
-    """Load CUB, split by image, build the vocabulary, return loaders.
+    """Load CUB, crop birds, split identically to the encoder, and return loaders.
 
     Returns a dict with train/validation/test loaders and datasets, the
     vocabulary, and the token counter for inspection.
@@ -126,20 +141,18 @@ def make_caption_loaders(config, select_captions=True):
     """
     from datasets import load_dataset
 
-    train_rows = load_dataset(config["train_dataset"], split="train").to_pandas()
-    test_rows = load_dataset(config["test_dataset"], split="test").to_pandas()
-
-    train_frame, validation_frame = train_test_split(
-        train_rows,
-        test_size=config["validation_fraction"],
-        stratify=train_rows["label"],
-        random_state=config["seed"],
-        shuffle=True,
+    raw_train = isolate_bird(
+        load_dataset(config["train_dataset"], split="train"), config,
     )
+    raw_test = isolate_bird(
+        load_dataset(config["test_dataset"], split="test"), config,
+    )
+    split = split_train_validation(raw_train, config)
+
     frames = {
-        "train": train_frame.reset_index(drop=True),
-        "validation": validation_frame.reset_index(drop=True),
-        "test": test_rows.reset_index(drop=True),
+        "train": split["train"].to_pandas().reset_index(drop=True),
+        "validation": split["test"].to_pandas().reset_index(drop=True),
+        "test": raw_test.to_pandas().reset_index(drop=True),
     }
     for frame in frames.values():
         frame["image"] = frame["image"].apply(image_to_bytes)
