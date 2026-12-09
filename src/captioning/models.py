@@ -251,8 +251,10 @@ class TransformerCaptionDecoder(nn.Module):
     """
 
     def __init__(self, vocabulary_size, d_model=256, layers=2, heads=4,
-                 feedforward=1024, max_len=30, pad_id=0, dropout=0.1):
+                 feedforward=1024, max_len=30, pad_id=0, dropout=0.1,
+                 region_dropout=0.0):
         super().__init__()
+        self.region_dropout = float(region_dropout)
         # Step 2: each word becomes d_model numbers...
         self.embedding = nn.Embedding(vocabulary_size, d_model, padding_idx=pad_id)
         # ...plus a learned vector for its position, since attention alone
@@ -285,6 +287,20 @@ class TransformerCaptionDecoder(nn.Module):
             torch.ones(length, length, dtype=torch.bool, device=device), diagonal=1,
         )
 
+    def _region_padding_mask(self, regions):
+        """Randomly hide spatial tiles during training (True = ignored tile)."""
+        if not self.training or self.region_dropout <= 0.0:
+            return None
+        mask = (
+            torch.rand(regions.size(0), regions.size(1), device=regions.device)
+            < self.region_dropout
+        )
+        # Never mask 100% of tiles for an image (would cause NaN in softmax)
+        all_masked = mask.all(dim=1)
+        if all_masked.any():
+            mask[all_masked, 0] = False
+        return mask
+
     def forward(self, regions, caption_inputs):
         """Teacher forcing: all positions at once. Returns [B, L, vocabulary]."""
         length = caption_inputs.size(1)
@@ -292,12 +308,10 @@ class TransformerCaptionDecoder(nn.Module):
         words = self.embedding(caption_inputs) + self.position(positions)   # step 2
         hidden = self.layers(
             tgt=self.dropout(words),
-            memory=regions,                                    # step 4 looks here
+            memory=regions,                                                 # step 4 looks here
             tgt_mask=self.causal_mask(length, caption_inputs.device),       # step 3
+            memory_key_padding_mask=self._region_padding_mask(regions),
         )
-        # No separate padding mask is needed: the causal mask means a real word
-        # never sees the <pad> tokens after it, and the loss ignores the
-        # predictions made at <pad> positions.
         return self.output(self.final_norm(hidden))                         # step 7
 
 
@@ -410,13 +424,14 @@ def create_caption_model(config, vocabulary):
             )
         decoder = TransformerCaptionDecoder(
             vocabulary_size=len(vocabulary),
-            d_model=config.get("feature_size", 256),    # must match the regions' width
+            d_model=config.get("feature_size", 256),    
             layers=config.get("transformer_layers", 2),
             heads=config.get("transformer_heads", 4),
             feedforward=config.get("transformer_feedforward", 1024),
             max_len=config.get("max_caption_length", 30),
             pad_id=vocabulary.pad_id,
             dropout=config.get("decoder_dropout", 0.1),
+            region_dropout=config.get("region_dropout", 0.0),
         )
     elif decoder_type == "lstm":
         if head == "spatial":
