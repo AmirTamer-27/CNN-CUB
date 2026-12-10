@@ -106,14 +106,16 @@ class CaptionEncoder(nn.Module):
             else:
                 self.reduce = nn.Identity()
             self.spatial_shape = (map_channels, height, width)
-            regions = height * width                                # 25 at 5x5
             # Shrink each region from 512 numbers to feature_size (256), with the
             # SAME weights for every region.
             self.projection = nn.Linear(map_channels, feature_size)
-            # Attention by itself has no sense of where a region sits. A learned
-            # vector per region position lets "top-centre" mean something.
-            self.region_position = nn.Parameter(torch.zeros(1, regions, feature_size))
-            nn.init.normal_(self.region_position, std=0.02)
+            # Attention by itself has no sense of where a region sits. Factorized
+            # 2D (row, col) embeddings share vertical and horizontal axes across
+            # the grid so "top-centre" and "bottom" share spatial structure.
+            self.row_position = nn.Parameter(torch.zeros(1, height, 1, feature_size))
+            self.col_position = nn.Parameter(torch.zeros(1, 1, width, feature_size))
+            nn.init.normal_(self.row_position, std=0.02)
+            nn.init.normal_(self.col_position, std=0.02)
             # BatchNorm1d expects [B, C]; for [B, regions, C] LayerNorm is the fit.
             self.norm = nn.LayerNorm(feature_size)
         else:
@@ -199,10 +201,13 @@ class CaptionEncoder(nn.Module):
         features = self.reduce(features)
 
         if self.head == "spatial":
-            # [B, 512, 5, 5] -> [B, 512, 25] -> [B, 25, 512]: one row per region
+            # [B, 512, H, W] -> [B, 512, H*W] -> [B, H*W, 512]: one row per region
             regions = features.flatten(2).transpose(1, 2)
-            regions = self.projection(self.dropout(regions))      # [B, 25, 256]
-            return self.norm(regions + self.region_position)
+            regions = self.projection(self.dropout(regions))      # [B, H*W, 256]
+            position = (self.row_position + self.col_position).reshape(
+                1, -1, regions.size(-1)
+            )
+            return self.norm(regions + position)
 
         if features.dim() > 2:
             features = features.flatten(1)
