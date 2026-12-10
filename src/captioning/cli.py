@@ -310,7 +310,10 @@ def run_training(config):
         warmed = warm_start_encoder(model, config, device)
         mlflow.set_tag("warm_started", warmed)
 
-        criterion = nn.CrossEntropyLoss(ignore_index=vocabulary.pad_id)
+        criterion = nn.CrossEntropyLoss(
+            ignore_index=vocabulary.pad_id,
+            label_smoothing=config.get("label_smoothing", 0.0),
+        )
         optimizer_name = config.get("optimizer", "adam").lower()
         if optimizer_name == "adamw":
             optimizer = torch.optim.AdamW(
