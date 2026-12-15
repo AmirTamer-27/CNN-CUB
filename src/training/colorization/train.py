@@ -18,7 +18,12 @@ from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
 from src.models.colorization_global_fusion_unet import (
     BirdGlobalFusionUNet, BirdGlobalFusionYCbCrUNet,
 )
+from src.models.colorization_resnext_unet import (
+    ResNeXtColorizationUNet, ResNeXtGlobalFusionUNet,
+    ResNeXtGlobalFusionYCbCrUNet, ResNeXtYCbCrUNet,
+)
 from src.models.colorization_unet import BirdColorizationUNet, BirdYCbCrUNet
+from src.training.colorization.resnext_encoder import RESNEXT_MODEL, load_resnext_encoder
 from src.training.colorization.monitor import (
     CHECKPOINT_METRICS, ProgressMonitor, build_lr_scheduler,
 )
@@ -30,10 +35,19 @@ MODEL_CLASSES = {
     ("global_fusion", "rgb"): BirdGlobalFusionUNet,
     ("global_fusion", "ycbcr"): BirdGlobalFusionYCbCrUNet,
 }
+RESNEXT_MODEL_CLASSES = {
+    ("unet", "rgb"): ResNeXtColorizationUNet,
+    ("unet", "ycbcr"): ResNeXtYCbCrUNet,
+    ("global_fusion", "rgb"): ResNeXtGlobalFusionUNet,
+    ("global_fusion", "ycbcr"): ResNeXtGlobalFusionYCbCrUNet,
+}
 ARCHITECTURES = ("unet", "global_fusion")
+SCRATCH_ENCODER = "bird_cnn_delayed_pooling"
+ENCODERS = (SCRATCH_ENCODER, RESNEXT_MODEL)
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device):
+def train_one_epoch(model, loader, criterion, optimizer, device, scaler=None):
+    """One pass over the training set. With a GradScaler, the forward pass runs in float16."""
     model.train()
     total_loss = 0.0
     total_images = 0
@@ -45,10 +59,18 @@ def train_one_epoch(model, loader, criterion, optimizer, device):
         encoder_input = rgb_to_grayscale(target_rgb, num_output_channels=3)
 
         optimizer.zero_grad()
-        prediction = model(encoder_input)  # RGB in both modes; loss stays in RGB
-        loss = criterion(prediction, target_rgb)
-        loss.backward()
-        optimizer.step()
+        if scaler is None:
+            prediction = model(encoder_input)  # RGB in both modes; loss stays in RGB
+            loss = criterion(prediction, target_rgb)
+            loss.backward()
+            optimizer.step()
+        else:
+            with torch.autocast(device_type=device.type, dtype=torch.float16):
+                prediction = model(encoder_input)
+            loss = criterion(prediction.float(), target_rgb)  # loss in float32
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
         batch_size = target_rgb.size(0)
         total_loss += loss.item() * batch_size
@@ -124,10 +146,13 @@ def validate_regions(model, loader, device):
 def save_colorization_weights(model, checkpoint_path):
     """Save the decoder and any encoder blocks fine-tuned for colorization."""
     colorization_weights = {}
-    trainable_encoder_prefixes = [
-        f"encoder.{block_name}."
-        for block_name in model.trainable_encoder_blocks
-    ]
+    if hasattr(model, "trainable_encoder_prefixes"):  # ResNeXt stages span several modules
+        trainable_encoder_prefixes = model.trainable_encoder_prefixes()
+    else:
+        trainable_encoder_prefixes = [
+            f"encoder.{block_name}."
+            for block_name in model.trainable_encoder_blocks
+        ]
 
     for name, weights in model.state_dict().items():
         is_decoder_weight = not name.startswith("encoder.")
@@ -166,6 +191,10 @@ def main():
     validation_region = config.get("validation_region", "full")
     if validation_region not in ("full", "bird"):
         raise ValueError("validation_region must be 'full' or 'bird'.")
+    encoder_name = config.get("encoder", SCRATCH_ENCODER)
+    if encoder_name not in ENCODERS:
+        raise ValueError(f"encoder must be one of {ENCODERS}.")
+    mixed_precision = bool(config.get("mixed_precision", False))
 
     torch.manual_seed(config["seed"])
     if torch.cuda.is_available():
@@ -176,24 +205,33 @@ def main():
     else:
         device = torch.device("cpu")
 
-    source_config, weights_path, _, source_artifact = download_run_weights(
-        config,
-        args.run_id,
-        args.artifact_path,
-    )
-    if source_config["model"] != "bird_cnn_delayed_pooling":
-        raise ValueError("Colorization currently requires a delayed-pooling encoder run.")
+    if encoder_name == RESNEXT_MODEL:
+        # Pretrained ResNeXt-101 fine-tuned on CUB; the decoder matches its stage widths.
+        encoder, source_artifact = load_resnext_encoder(config, args.run_id, args.artifact_path)
+        model_class = RESNEXT_MODEL_CLASSES[(architecture, color_space)]
+    else:
+        source_config, weights_path, _, source_artifact = download_run_weights(
+            config,
+            args.run_id,
+            args.artifact_path,
+        )
+        if source_config["model"] != SCRATCH_ENCODER:
+            raise ValueError(
+                "This run is not a delayed-pooling CNN. For a ResNeXt run set "
+                "'encoder: resnext101' in the config."
+            )
 
-    encoder = BirdCNNDelayedPooling(
-        num_classes=source_config["num_classes"],
-        dropout=source_config.get("dropout", 0.0),
-        dropout2d=source_config.get("dropout2d", 0.0),
-    )
-    encoder.load_state_dict(
-        torch.load(weights_path, map_location="cpu", weights_only=True)
-    )
+        encoder = BirdCNNDelayedPooling(
+            num_classes=source_config["num_classes"],
+            dropout=source_config.get("dropout", 0.0),
+            dropout2d=source_config.get("dropout2d", 0.0),
+        )
+        encoder.load_state_dict(
+            torch.load(weights_path, map_location="cpu", weights_only=True)
+        )
+        model_class = MODEL_CLASSES[(architecture, color_space)]
 
-    model = MODEL_CLASSES[(architecture, color_space)](
+    model = model_class(
         encoder=encoder,
         trainable_encoder_blocks=config.get("trainable_encoder_blocks", []),
         adapt_trainable_batch_norm=config.get(
@@ -262,13 +300,20 @@ def main():
         checkpoint_metric, early_stopping_min_delta, early_stopping_patience
     )
     scheduler = build_lr_scheduler(optimizer, config, early_stopping_min_delta)
+    scaler = None
+    if mixed_precision:
+        if device.type != "cuda":
+            raise ValueError("mixed_precision needs a CUDA GPU.")
+        scaler = torch.amp.GradScaler("cuda")
 
     mlflow.set_tracking_uri(TRACKING_URI)
     mlflow.set_experiment("bird-colorization")
 
     with mlflow.start_run(run_name=config["run_name"]):
         mlflow.log_params({
+            "encoder": encoder_name,
             "encoder_run_id": args.run_id,
+            "mixed_precision": mixed_precision,
             "encoder_artifact": source_artifact,
             "trainable_encoder_blocks": ",".join(
                 model.trainable_encoder_blocks
@@ -303,7 +348,7 @@ def main():
 
         for epoch in range(config["epochs"]):
             train_loss = train_one_epoch(
-                model, train_loader, criterion, optimizer, device
+                model, train_loader, criterion, optimizer, device, scaler
             )
             region_metrics = {}
             if validation_region == "bird":
