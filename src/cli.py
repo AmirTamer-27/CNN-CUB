@@ -1,6 +1,9 @@
 """Start training from the project root with:
 python -m src.cli train --config PATH
 
+Evaluate a saved ResNeXt checkpoint on the test set:
+python -m src.cli evaluate-test --config PATH --weights PATH
+
 Analyze validation (local weights file, or weights from an MLflow run):
 python -m src.cli analyze-validation --config PATH --weights PATH
 python -m src.cli analyze-validation --config PATH --run-id RUN_ID [--artifact-path weights/FILE.pth]
@@ -24,9 +27,10 @@ from src.models.bird_resnet18 import BirdResNet18
 from src.training.trainer import fit
 
 # ResNeXt imports
-from src.data.transfer_dataset import make_transfer_loaders
+from src.data.transfer_dataset import make_transfer_loaders, make_test_loader as make_transfer_test_loader
 from src.models.transfer import create_resnext_classifier
 from src.training.transfer_trainer import fit_transfer
+from src.training.trainer import validate
 
 
 def main():
@@ -35,6 +39,13 @@ def main():
 
     train_command = commands.add_parser("train")
     train_command.add_argument("--config", required=True)
+
+    transfer_command = commands.add_parser(
+        "evaluate-test",
+        help="Evaluate a saved ResNeXt checkpoint on the official test set",
+    )
+    transfer_command.add_argument("--config", required=True)
+    transfer_command.add_argument("--weights", required=True)
 
     analysis_command = commands.add_parser(
         "analyze-validation",
@@ -106,6 +117,9 @@ def main():
         config, test_weights, source_experiment, source_artifact = download_run_weights(
             config, args.run_id, args.artifact_path,
         )
+
+        if config["model"] == "resnext101":
+            parser.error("use evaluate-test --config PATH --weights PATH for ResNeXt models")
 
     # 1. Validate the selected model.
     supported_models = (
@@ -236,7 +250,40 @@ def main():
     print(f"Model: {config['model']}")
     print(f"Device: {device}")
 
-    # 5. Handle validation analysis.
+    # 5. Handle standalone test set evaluation.
+    if args.command == "evaluate-test":
+        if config["model"] != "resnext101":
+            raise NotImplementedError("evaluate-test currently supports ResNeXt checkpoints.")
+
+        print("\nEvaluating saved checkpoint on the official test set...")
+        test_loader = make_transfer_test_loader(config)
+        criterion = nn.CrossEntropyLoss()
+
+        checkpoint_state = torch.load(args.weights, map_location=device)
+        if isinstance(checkpoint_state, dict) and "model_state_dict" in checkpoint_state:
+            model.load_state_dict(checkpoint_state["model_state_dict"])
+        else:
+            model.load_state_dict(checkpoint_state)
+
+        model.eval()
+        test_metrics = validate(
+            model,
+            test_loader,
+            criterion,
+            device,
+            config["num_classes"],
+        )
+
+        print("\n" + "="*30)
+        print(" OFFICIAL TEST SET RESULTS ")
+        print("="*30)
+        print(f"Test Loss: {test_metrics['loss']:.4f}")
+        print(f"Test Accuracy: {test_metrics['accuracy']:.2f}%")
+        print(f"Test Macro Recall: {test_metrics['macro_recall']:.2f}%")
+        print("="*30 + "\n")
+        return
+
+    # 6. Handle validation analysis.
     if args.command == "analyze-validation":
         if config["model"] == "resnext101":
             raise NotImplementedError(
@@ -262,7 +309,7 @@ def main():
         )
         return
 
-    # 6. Configure MLflow.
+    # 7. Configure MLflow.
     mlflow.set_tracking_uri(
         "https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow"
     )
