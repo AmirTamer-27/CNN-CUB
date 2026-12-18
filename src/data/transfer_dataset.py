@@ -10,6 +10,7 @@ from src.data.transforms import (
     resize_and_pad,
 )
 from src.data.bounding_boxes import crop_dataset
+from src.data.dataset import WORKERS
 
 
 def make_transfer_loaders(config):
@@ -67,7 +68,7 @@ def make_transfer_loaders(config):
         train,
         batch_size=config["batch_size"],
         shuffle=True,
-        num_workers=config.get("num_workers", 2),
+        num_workers=config.get("num_workers", 2) if WORKERS else 0,
         generator=generator,
     )
 
@@ -75,7 +76,7 @@ def make_transfer_loaders(config):
         validation,
         batch_size=config["batch_size"],
         shuffle=False,
-        num_workers=config.get("num_workers", 2),
+        num_workers=config.get("num_workers", 2) if WORKERS else 0,
     )
 
     class_names = full_train.features["label"].names
@@ -112,7 +113,7 @@ def make_test_loader(config):
         test_dataset,
         batch_size=config["batch_size"],
         shuffle=False,
-        num_workers=config.get("num_workers", 2),
+        num_workers=config.get("num_workers", 2) if WORKERS else 0,
     )
 
     return test_loader

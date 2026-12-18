@@ -6,6 +6,10 @@ from src.data.transforms import prepare_images, resize_and_pad
 from src.data.bounding_boxes import crop_dataset
 from src.data.segmentation import add_bird_masks, segment_dataset
 
+# The loaders prepare images in local functions, which only forked worker processes can
+# receive. Where fork is not the default (macOS, Windows), load in the main process.
+WORKERS = 2 if torch.multiprocessing.get_all_start_methods()[0] == "fork" else 0
+
 
 def check_image_source(config):
     """Bounding-box crops and segmentation are alternative bird-only inputs."""
@@ -66,8 +70,8 @@ def make_masked_validation_loader(config):
 
     return DataLoader(
         validation.with_transform(prepare_validation),
-        batch_size=config["batch_size"], shuffle=False, num_workers=2,
-        pin_memory=torch.cuda.is_available(), persistent_workers=True,
+        batch_size=config["batch_size"], shuffle=False, num_workers=WORKERS,
+        pin_memory=torch.cuda.is_available(), persistent_workers=WORKERS > 0,
     )
 
 
@@ -106,18 +110,18 @@ def make_loaders(config):
         train, 
         batch_size=config["batch_size"], 
         shuffle=True,
-        num_workers=2,
+        num_workers=WORKERS,
         pin_memory=pin_memory,
-        persistent_workers=True,
+        persistent_workers=WORKERS > 0,
         generator=generator,
     )
     validation_loader = DataLoader(
         validation, 
         batch_size=config["batch_size"],
         shuffle=False, 
-        num_workers=2,
+        num_workers=WORKERS,
         pin_memory=pin_memory,
-        persistent_workers=True,
+        persistent_workers=WORKERS > 0,
     )
     class_names = full_train.features["label"].names
     return train_loader, validation_loader, class_names
@@ -137,7 +141,7 @@ def make_test_loader(config):
     test = test.with_transform(prepare_test)
     loader = DataLoader(
         test, batch_size=config["batch_size"], shuffle=False,
-        num_workers=2, persistent_workers=True,
+        num_workers=WORKERS, persistent_workers=WORKERS > 0,
         pin_memory=torch.cuda.is_available(),
     )
     return loader, class_names

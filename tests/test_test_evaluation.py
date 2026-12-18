@@ -10,7 +10,7 @@ from PIL import Image
 import torch
 from torch import nn
 
-from src.data.dataset import make_test_loader
+from src.data.dataset import WORKERS, make_test_loader
 from src.evaluation.test_evaluation import download_run_weights, evaluate_test, log_test_results
 
 
@@ -40,7 +40,7 @@ class TestEvaluationTests(unittest.TestCase):
             self.assertTrue(torch.all(first[0] == 1))
             self.assertTrue(torch.all(first[1:] == 0))
             self.assertEqual(names, ['bird'])
-            self.assertEqual(loader.num_workers, 2)
+            self.assertEqual(loader.num_workers, WORKERS)  # 2 on Linux, 0 where workers cannot start
 
     def test_inference_uses_eval_no_grad_and_sample_weighted_loss(self):
         model = nn.Sequential(nn.BatchNorm1d(2), nn.Dropout(0.9))
