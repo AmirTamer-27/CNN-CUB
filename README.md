@@ -10,7 +10,7 @@ species), and three tasks:
 | Colorization | U-Net with global fusion on the from-scratch encoder, YCbCr | 23.10 dB PSNR |
 | Captioning | Transformer decoder on the from-scratch encoder | 0.680 CIDEr |
 
-- Trained models: [Google Drive](https://drive.google.com/drive/folders/1YKeZGE0nUGZRhnBSGxEb18Ey5Uef6O4J?usp=sharing)
+- Trained models: [Google Drive](https://drive.google.com/drive/folders/1v1cPXku5i6mxCxkgokoTXE2O1G8TFFZI?usp=share_link)
 - Experiment tracking: [MLflow on DagsHub](https://dagshub.com/AmirTamer-27/CNN-CUD.mlflow)
 - Exploratory data analysis: [basemw0/EDA](https://github.com/basemw0/EDA)
 
