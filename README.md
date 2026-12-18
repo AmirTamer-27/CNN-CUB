@@ -166,3 +166,24 @@ Compare validation performance with the baseline; lower training accuracy under
 augmentation alone does not mean the experiment failed. Preview transformed
 training images before a full run; these probabilities and strength are starting
 choices, not optimized settings.
+
+## Inference on your own photo
+
+A small web UI (drag in a photo, pick a task, press Run):
+
+```bash
+python -m src.inference.app
+```
+
+Then open http://127.0.0.1:7860. The same pipelines also run from the command line.
+
+Each pipeline keeps the given MLflow run's weights in `model_weights/<run_id>/` and
+downloads them only if they are not there, so a run used once works offline. Photos are
+only resized (with gray padding) and scaled to 0-1. There is no bird cropping, so
+expect weaker results than the reported bounding-box scores.
+
+```bash
+python -m src.inference.classify --run-id 6e6ca9d5dfd24a8399a690aa31c0dbdf --image bird.jpg
+python -m src.inference.colorize --run-id 6c24ee822de240968acd7218559f0190 --image bird.jpg --output colored.png
+python -m src.inference.caption  --run-id ddcf3e1f0c19415e8598e369edf73932 --image bird.jpg
+```

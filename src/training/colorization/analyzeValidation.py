@@ -87,13 +87,11 @@ def read_architecture(run_id):
     return MlflowClient().get_run(run_id).data.params.get("architecture", "unet")
 
 
-def check_trained_blocks(colorization_weights, run_id):
+def check_trained_blocks(colorization_weights, recorded):
     """The blocks fine-tuned for colorization must be in its checkpoint.
 
     Otherwise the encoder run's original weights would silently be used for them.
     """
-    mlflow.set_tracking_uri(TRACKING_URI)
-    recorded = MlflowClient().get_run(run_id).data.params.get("trainable_encoder_blocks", "none")
     blocks = [] if recorded == "none" else recorded.split(",")
     absent = [block for block in blocks
               if not any(key.startswith(f"encoder.{block}.") for key in colorization_weights)]
@@ -113,7 +111,19 @@ def build_model(config, colorization_run_id, device):
         encoder_run_id,
         encoder_artifact,
     )
+    mlflow.set_tracking_uri(TRACKING_URI)
+    recorded = MlflowClient().get_run(colorization_run_id).data.params.get(
+        "trainable_encoder_blocks", "none"
+    )
+    return assemble_model(
+        source_config, encoder_path, checkpoint_path,
+        architecture, color_space, recorded, device,
+    )
 
+
+def assemble_model(source_config, encoder_path, checkpoint_path,
+                   architecture, color_space, recorded_blocks, device):
+    """Build the colorization model from already downloaded encoder and decoder weights."""
     if source_config["model"] != "bird_cnn_delayed_pooling":
         raise ValueError("Colorization requires a delayed-pooling encoder run.")
 
@@ -146,7 +156,7 @@ def build_model(config, colorization_run_id, device):
         map_location="cpu",
         weights_only=True,
     )
-    check_trained_blocks(colorization_weights, colorization_run_id)
+    check_trained_blocks(colorization_weights, recorded_blocks)
     missing_keys, unexpected_keys = model.load_state_dict(
         colorization_weights,
         strict=False,

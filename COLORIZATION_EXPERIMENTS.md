@@ -229,6 +229,18 @@ The Milestone 2 deadline is **18 Dec**, and captioning shares it. Colorization i
 4. **Benchmarking (5% of the grade).** Run an open-source colorizer, such as Zhang et al.'s pretrained ECCV16/SIGGRAPH17 models, on the **same validation split**. Report the same metrics and explain the differences, for example vivid methods scoring lower on PSNR.
 5. ~~Fix the Lab run~~ **Superseded by YCbCr (§10),** which removes the same problems more simply. Lab training was removed from the code. Old Lab runs can still be loaded for analysis.
 
+## Test set results (official CUB test split)
+
+Final from-scratch-encoder model: U-Net with global fusion, YCbCr output, blocks 5–6 fine-tuned, plateau scheduler.
+
+| Images | MAE | MSE | PSNR (dB) |
+|---|---|---|---|
+| 5794 | 0.0358 | 0.004902 | **23.10** |
+
+- Colorization run `6c24ee822de240968acd7218559f0190`, encoder run `6e6ca9d5dfd24a8399a690aa31c0dbdf`.
+- Bounding-box crops, 320 px, full-image metrics. Validation PSNR of the same checkpoint: 23.04 dB.
+- Produced with `analyzeValidation --split test`. Not logged to MLflow.
+
 ## Open items
 
 - **Experiment #8** (blocks 4–6 unfrozen) has not been run.
