@@ -34,10 +34,12 @@ There are two PSNR regions, and they must not be mixed in one comparison:
 | 10 | Bbox crops | Old (bbox) | **YCbCr** | 22.95 | `[TODO]` | `[TODO]` |
 | 11 | Segmented | Segmentation | **YCbCr** | `[TODO]` | `[TODO]` (best seen 22.25 at epoch 8) | `[TODO]` |
 | 12 | Bbox crops | Segmentation | YCbCr | *proposed* | | |
+| 13 | Bbox crops | Old (bbox), + global fusion | YCbCr | 22.998 (best epoch) | `[TODO]` | `[TODO]` |
+| 14 | Bbox crops | Old (bbox), + global fusion, plateau LR + PSNR checkpointing | YCbCr | **23.041** (best epoch) | `[TODO]` | `[TODO]` |
 
 Background PSNR for #9 was 39.75 dB. Bird and gain columns for #10–11 come from `evaluate_bird_pixels.py` on each run's saved checkpoint.
 
-The best full-image result is **#10, YCbCr on bbox crops, at 22.95 dB**. Whether it actually beats #2 depends on the reproduction issue described in §10.
+The best full-image result is **#14, YCbCr + global fusion + plateau LR, at 23.04 dB** (#13: 23.00, #10: 22.95). All three are within about 0.1 dB of each other, and whether they beat #2 depends on the reproduction issue described in §10.
 
 > **How to read the gaps.** Most differences are 0.05–0.25 dB from single runs. We have not measured how much PSNR moves between two runs that differ only in random seed. Until we do, gaps below about 0.1–0.15 dB (e.g. #2 vs #7, #4 vs #6) should be treated as *possibly noise*, not as evidence that one setup is better.
 
@@ -141,6 +143,31 @@ YCbCr keeps the one benefit Lab offered, that lightness is never predicted, with
 **Caution about the +0.16 dB.** When `evaluate_bird_pixels.py` re-scored the saved #2 RGB checkpoint, its full PSNR came out at **22.95 dB, not the 22.79 logged during training**. That 0.17 dB discrepancy is still unexplained. A `--cross-check` run is pending. If 22.95 is the correct figure for #2, then YCbCr **ties** RGB rather than beating it. The fair comparison is to re-score #10 with the same tool and compare both re-scored numbers, both full and bird.
 
 **Checkpoint-selection caveat found during #11.** The checkpoint is chosen by the lowest validation loss, which is **MAE** for MAE runs, not by the highest PSNR. In #11, epoch 8 had the best PSNR (22.25) but MAE 0.0415, while epoch 9 had MAE 0.0414 but PSNR 21.88. The saved weights were therefore epoch 9's. MLflow's `best_validation_psnr` is the maximum over epochs and does **not** necessarily belong to the saved checkpoint. Option under consideration: a `checkpoint_metric: psnr` setting.
+
+## 13–14. Global fusion (YCbCr, MAE, blocks 5–6 unfrozen)
+
+**Why we tried it.** The plain U-Net decodes each pixel from a small neighbourhood of the 10×10 bottleneck, so evidence far away (the head, which identifies the species) cannot influence the belly's color. Global fusion copies the encoder's 512-number global average pool to every bottleneck position and mixes it in with a 1×1 convolution (`colorization_global_fusion_unet.py`). Nothing downstream of the bottleneck changes. It targets the multimodality problem (§1–2) from the information side: give the decoder the species-level cue instead of changing the loss.
+
+**Results** (best-epoch full PSNR from MLflow):
+
+| Run | Config | Best PSNR (dB) |
+|---|---|---|
+| #13 | MLflow run `..._globalFusion_psnr`: no scheduler, checkpoint by PSNR, patience 10, min_delta 0.02 dB. Best epoch 15 of 23. | 22.998 |
+| #14 | MLflow run `..._globalFusion_plateau_psnr`: same, plus plateau LR (×0.5, patience 3). Best epoch 14 of 24. | 23.041 |
+
+(Checked against the MLflow params on 2026-12-15. The repo file `colorization_global_fusion.yaml` still says MAE checkpointing and patience 8, so it is **not** what #13 ran with. Treat the MLflow params as the truth.)
+
+**Reading them.**
+- #14 beat #13 by **0.043 dB**, far below the ~0.1–0.15 dB we treat as possible noise. The two runs differ **only in the scheduler**, so the comparison is clean, but one 0.04 dB gap from single runs does not show the scheduler helps.
+- In both runs the saved checkpoint is the best-PSNR epoch, so the reported numbers match the weights.
+- Both runs peak around epoch 14–15 and stop at 23–24 epochs, which points to quick overfitting (see the augmentation note in the code review).
+- Against #10 (plain YCbCr, 22.95): +0.05 dB (#13) and +0.09 dB (#14). Also within the noise range, so global fusion is **not yet shown to help**. Re-score all three with `evaluate_bird_pixels.py` for a like-for-like comparison, as in the §10 caution.
+- Still missing for a clean ablation: the plain YCbCr model with the plateau/PSNR settings (`colorization_plateau_psnr.yaml`), which separates the scheduler's effect from global fusion's.
+
+## References behind the methods
+
+- **Color bins (§3):** Zhang, Isola, Efros, *Colorful Image Colorization*, ECCV 2016. Predicts a distribution over quantized Lab a/b bins instead of a continuous color, to handle multimodality.
+- **GAN (§4):** Isola et al., *Image-to-Image Translation with Conditional Adversarial Networks* (pix2pix), CVPR 2017. Pairs a conditional discriminator with a U-Net generator and a pixel (L1) loss.
 
 ## Current decision: segmented images vs bbox crops
 

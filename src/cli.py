@@ -1,8 +1,9 @@
 """Start training from the project root with:
 python -m src.cli train --config PATH
 
-Analyze validation:
+Analyze validation (local weights file, or weights from an MLflow run):
 python -m src.cli analyze-validation --config PATH --weights PATH
+python -m src.cli analyze-validation --config PATH --run-id RUN_ID [--artifact-path weights/FILE.pth]
 """
 
 import argparse
@@ -40,7 +41,9 @@ def main():
         help="Inspect a saved model on the validation split",
     )
     analysis_command.add_argument("--config", required=True)
-    analysis_command.add_argument("--weights", required=True)
+    analysis_command.add_argument("--weights", help="Local .pth state dict")
+    analysis_command.add_argument("--run-id", help="MLflow training run containing weights")
+    analysis_command.add_argument("--artifact-path", help="Optional exact weights/filename.pth (with --run-id)")
 
     test_command = commands.add_parser("test", help="Evaluate official test images using MLflow weights")
     test_command.add_argument("--config", required=True)
@@ -82,6 +85,21 @@ def main():
                           args.lr_range, args.dropout2d_range, args.search_seed,
                           dry_run=args.dry_run)
         return
+
+    analysis_weights = None
+    if args.command == "analyze-validation":
+        if bool(args.weights) == bool(args.run_id):
+            parser.error("analyze-validation needs exactly one of --weights or --run-id")
+        if args.artifact_path and not args.run_id:
+            parser.error("--artifact-path can only be used with --run-id")
+        analysis_weights = args.weights
+        if args.run_id:
+            # Restores the run's model, image size and bird-input settings onto the
+            # base config, then downloads its weights from MLflow.
+            from src.evaluation.test_evaluation import download_run_weights
+            config, analysis_weights, _, _ = download_run_weights(
+                config, args.run_id, args.artifact_path,
+            )
 
     if args.command == "test":
         from src.evaluation.test_evaluation import download_run_weights
@@ -228,7 +246,7 @@ def main():
 
         # Load onto CPU first so GPU-saved weights work on other devices.
         state = torch.load(
-            args.weights,
+            analysis_weights,
             map_location="cpu",
             weights_only=True,
         )

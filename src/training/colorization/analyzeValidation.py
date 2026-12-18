@@ -1,4 +1,8 @@
-"""Display random validation targets beside their reconstructed color images."""
+"""Show random targets beside their reconstructed color images and score a whole split.
+
+--split validation (default) uses the training run's validation images; --split test uses
+the official CUB test set. Both report MAE, MSE and PSNR over every image in the split.
+"""
 
 import argparse
 import ast
@@ -13,14 +17,14 @@ import torch
 from torchvision.transforms.functional import rgb_to_grayscale
 import yaml
 
-from src.data.dataset import check_image_source, make_loaders
+from src.data.dataset import check_image_source, make_loaders, make_test_loader
+from src.evaluation.colorization_metrics import check_encoder_match
 from src.evaluation.test_evaluation import TRACKING_URI, download_run_weights
 from src.models.bird_cnn_delayed_pooling import BirdCNNDelayedPooling
 from src.models.colorization_global_fusion_unet import (
     BirdGlobalFusionUNet, BirdGlobalFusionYCbCrUNet,
 )
 from src.models.colorization_unet import BirdColorizationUNet, BirdLabRegressionUNet, BirdYCbCrUNet
-from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
 
 
 def restore_image_source(config, params):
@@ -83,6 +87,21 @@ def read_architecture(run_id):
     return MlflowClient().get_run(run_id).data.params.get("architecture", "unet")
 
 
+def check_trained_blocks(colorization_weights, run_id):
+    """The blocks fine-tuned for colorization must be in its checkpoint.
+
+    Otherwise the encoder run's original weights would silently be used for them.
+    """
+    mlflow.set_tracking_uri(TRACKING_URI)
+    recorded = MlflowClient().get_run(run_id).data.params.get("trainable_encoder_blocks", "none")
+    blocks = [] if recorded == "none" else recorded.split(",")
+    absent = [block for block in blocks
+              if not any(key.startswith(f"encoder.{block}.") for key in colorization_weights)]
+    if absent:
+        raise ValueError(f"Colorization checkpoint lacks its fine-tuned blocks: {absent}.")
+    print(f"Fine-tuned encoder blocks taken from the colorization run: {blocks or 'none'}")
+
+
 def build_model(config, colorization_run_id, device):
     architecture = read_architecture(colorization_run_id)
     checkpoint_path, encoder_run_id, encoder_artifact, color_space = download_colorization_weights(
@@ -127,6 +146,7 @@ def build_model(config, colorization_run_id, device):
         map_location="cpu",
         weights_only=True,
     )
+    check_trained_blocks(colorization_weights, colorization_run_id)
     missing_keys, unexpected_keys = model.load_state_dict(
         colorization_weights,
         strict=False,
@@ -144,7 +164,8 @@ def build_model(config, colorization_run_id, device):
     return model.to(device)
 
 
-def collect_random_samples(model, loader, device, sample_count, seed):
+def collect_random_samples(model, loader, device, sample_count, seed, totals=None):
+    """Return random samples; if `totals` is a dict, also score every image in the loader."""
     available_samples = len(loader.dataset)
     sample_count = min(sample_count, available_samples)
     selected_indices = set(
@@ -162,6 +183,8 @@ def collect_random_samples(model, loader, device, sample_count, seed):
                 non_blocking=device.type == "cuda",
             )
             if isinstance(model, BirdLabRegressionUNet):
+                # Imported here: only legacy Lab runs need kornia.
+                from src.training.colorization.lab_colors import lab_ab_to_rgb, prepare_lab
                 encoder_input, lightness, target_ab = prepare_lab(target_rgb)
                 predicted_rgb = lab_ab_to_rgb(lightness, model(encoder_input))
                 target_rgb = lab_ab_to_rgb(lightness, target_ab)
@@ -171,6 +194,13 @@ def collect_random_samples(model, loader, device, sample_count, seed):
             image_mae = torch.abs(predicted_rgb - target_rgb).mean(
                 dim=(1, 2, 3)
             )
+
+            if totals is not None:
+                difference = predicted_rgb - target_rgb
+                totals["images"] = totals.get("images", 0) + target_rgb.size(0)
+                totals["values"] = totals.get("values", 0) + difference.numel()
+                totals["absolute"] = totals.get("absolute", 0.0) + difference.abs().sum().item()
+                totals["squared"] = totals.get("squared", 0.0) + (difference ** 2).sum().item()
 
             for batch_index in range(target_rgb.size(0)):
                 if current_index in selected_indices:
@@ -183,14 +213,25 @@ def collect_random_samples(model, loader, device, sample_count, seed):
 
                 current_index += 1
 
-            if len(samples) == sample_count:
+            if totals is None and len(samples) == sample_count:
                 break
 
     samples.sort(key=lambda sample: sample["index"])
     return samples
 
 
-def save_comparison_grid(samples, output_path):
+def split_metrics(totals):
+    """Same definitions as training validation: PSNR from the MSE pooled over all pixels."""
+    mse = totals["squared"] / totals["values"]
+    return {
+        "images": totals["images"],
+        "mae": totals["absolute"] / totals["values"],
+        "mse": mse,
+        "psnr": float("inf") if mse == 0 else 10 * math.log10(1.0 / mse),
+    }
+
+
+def save_comparison_grid(samples, output_path, split="validation"):
     pairs_per_row = 3
     rows = math.ceil(len(samples) / pairs_per_row)
     figure, axes = plt.subplots(
@@ -224,7 +265,7 @@ def save_comparison_grid(samples, output_path):
         prediction_axis.axis("off")
 
     figure.suptitle(
-        "Random Colorization Validation Samples",
+        f"Random Colorization {split.capitalize()} Samples",
         fontsize=18,
     )
     figure.tight_layout(rect=(0, 0, 1, 0.98))
@@ -233,19 +274,24 @@ def save_comparison_grid(samples, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(figure)
-    print(f"Validation comparison saved to: {output_path}")
+    print(f"{split.capitalize()} comparison saved to: {output_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Analyze random colorization validation samples"
+        description="Analyze a colorization run on the validation or test split"
     )
     parser.add_argument("--config", required=True)
-    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--run-id", required=True,
+                        help="Colorization run (decoder and fine-tuned encoder blocks)")
+    parser.add_argument("--encoder-run-id",
+                        help="Optional: classification run of the encoder. It is read from "
+                             "the colorization run; if given, it must match.")
+    parser.add_argument("--split", choices=("validation", "test"), default="validation")
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument(
         "--output",
-        default="outputs/validation_analysis/colorization_random_samples.png",
+        help="Default: outputs/<split>_analysis/colorization_random_samples.png",
     )
     args = parser.parse_args()
 
@@ -263,21 +309,39 @@ def main():
         device = torch.device("cpu")
 
     print(f"Device: {device}")
+    run_params = MlflowClient(TRACKING_URI).get_run(args.run_id).data.params
+    if args.encoder_run_id:
+        check_encoder_match(run_params, args.encoder_run_id)
+    print(f"Colorization run: {args.run_id}\n"
+          f"Encoder run: {run_params.get('encoder_run_id')}")
     model = build_model(config, args.run_id, device)
     # Validation images must be prepared exactly as during training, whatever the YAML says now.
-    run_params = MlflowClient(TRACKING_URI).get_run(args.run_id).data.params
     config = restore_image_source(config, run_params)
+    for key in ("image_size", "seed"):
+        if key in run_params:
+            config[key] = int(run_params[key])
     print(f"Bounding boxes: {config['use_bounding_boxes']} | "
           f"Segmentation: {config['use_segmentation']}")
-    _, validation_loader, _ = make_loaders(config)
+    if args.split == "test":
+        loader, _ = make_test_loader(config)
+    else:
+        _, loader, _ = make_loaders(config)
+    totals = {}
     samples = collect_random_samples(
         model,
-        validation_loader,
+        loader,
         device,
         args.samples,
         config["seed"],
+        totals,
     )
-    save_comparison_grid(samples, args.output)
+    metrics = split_metrics(totals)
+    print(f"{args.split.capitalize()} images: {metrics['images']} | "
+          f"MAE: {metrics['mae']:.4f} | MSE: {metrics['mse']:.6f} | "
+          f"PSNR: {metrics['psnr']:.2f} dB")
+    output = args.output or (
+        f"outputs/{args.split}_analysis/colorization_random_samples.png")
+    save_comparison_grid(samples, output, args.split)
 
 
 if __name__ == "__main__":
