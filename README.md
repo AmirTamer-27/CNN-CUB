@@ -108,6 +108,17 @@ python -m src.captioning.cli test --config configs/captioning_transformer.yaml -
 The selected model (run `ddcf3e1f...`) used that config with three changes: `encoder_spatial_size: 7`,
 `lr_scheduler: cosine`, and an added `region_dropout: 0.2`.
 
+Decoding is greedy by default. Beam search with an image-contrastive score (beam 5, λ 0.35,
+chosen on validation) raises test CIDEr from 0.680 to 0.709 with the same weights; plain
+beam search scores higher still but collapses to 69 distinct captions. Read the captions
+section before quoting the gain: much of it is a switch to another common template.
+Details, tables and commands: [`CAPTIONING_DECODING.md`](CAPTIONING_DECODING.md).
+
+```bash
+python -m src.captioning.decode_eval --weights PATH.pth --split validation \
+    --beam-sizes 1 3 5 --length-penalties 0 --contrast-weights 0 0.35 --noise-check
+```
+
 ## Grad-CAM
 
 Saves the highest-loss and random validation predictions of a from-scratch classifier with
