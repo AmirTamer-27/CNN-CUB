@@ -382,7 +382,7 @@ def run_training(config):
         return run.info.run_id
 
 
-def run_test(config, run_id, artifact_path=None):
+def run_test(config, run_id, artifact_path=None, beam_size=1, length_penalty=0.0):
     set_seed(config["seed"])
     device = pick_device()
     configure_mlflow(config)
@@ -410,9 +410,15 @@ def run_test(config, run_id, artifact_path=None):
         device, vocabulary,
         max_len=config["max_caption_length"],
         description="Test",
+        beam_size=beam_size,
+        length_penalty=length_penalty,
     )
 
-    print(f"\nTEST loss {metrics['loss']:.4f}")
+    decoding = "greedy" if beam_size == 1 else (
+        f"beam {beam_size}, length penalty {length_penalty:g}"
+    )
+    print(f"\nDecoding: {decoding}")
+    print(f"TEST loss {metrics['loss']:.4f}")
     for key in METRIC_KEYS:
         print(f"  {key:8s} {metrics[key]:.4f}")
     print(f"  distinct captions {metrics['distinct_captions']}/{metrics['images']}"
@@ -451,7 +457,9 @@ def run_test(config, run_id, artifact_path=None):
             "task": "captioning",
             "source_run_id": run_id,
             "source_artifact_path": artifact_path or "weights",
+            "decoding": decoding,
         })
+        mlflow.log_params({"beam_size": beam_size, "length_penalty": length_penalty})
         mlflow.log_metrics(flat_metrics("test", metrics))
         mlflow.log_artifact("test_metrics.json", artifact_path="test")
         mlflow.log_artifact("test_predictions.csv", artifact_path="test")
@@ -507,6 +515,10 @@ def main():
     test_command.add_argument("--config", required=True)
     test_command.add_argument("--run-id", required=True)
     test_command.add_argument("--artifact-path", help="Optional exact weights/filename.pth")
+    test_command.add_argument("--beam-size", type=int, default=1,
+                              help="1 = greedy (default); >1 = beam search")
+    test_command.add_argument("--length-penalty", type=float, default=0.0,
+                              help="beam search only: score / length ** this")
 
     diagnose_command = commands.add_parser(
         "diagnose", help="Check whether captions depend on the image at all",
@@ -526,7 +538,8 @@ def main():
     if arguments.command == "train":
         run_training(config)
     elif arguments.command == "test":
-        run_test(config, arguments.run_id, arguments.artifact_path)
+        run_test(config, arguments.run_id, arguments.artifact_path,
+                 arguments.beam_size, arguments.length_penalty)
     elif arguments.command == "consensus-check":
         run_consensus_check(config)
     else:

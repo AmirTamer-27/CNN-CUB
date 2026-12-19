@@ -47,8 +47,12 @@ def train_one_epoch(model, loader, criterion, optimizer, device, grad_clip=5.0):
 
 @torch.no_grad()
 def evaluate(model, loader, dataset, criterion, device, vocabulary,
-             max_len=30, description="Validation"):
-    """One pass: teacher-forced loss, then free-running captions and metrics."""
+             max_len=30, description="Validation", beam_size=1, length_penalty=0.0):
+    """One pass: teacher-forced loss, then free-running captions and metrics.
+
+    Training always selects checkpoints with greedy decoding (beam_size=1);
+    beam search is for evaluating a model that has already been selected.
+    """
     model.eval()
     total_loss = 0.0
     seen = 0
@@ -67,7 +71,10 @@ def evaluate(model, loader, dataset, criterion, device, vocabulary,
         total_loss += loss.item() * images.size(0)
         seen += images.size(0)
 
-        sequences = model.generate(features=features, max_len=max_len)
+        sequences = model.generate(
+            features=features, max_len=max_len,
+            beam_size=beam_size, length_penalty=length_penalty,
+        )
         for index, sequence in zip(indices.tolist(), sequences):
             predictions[index] = [vocabulary.decode(sequence)]
             references[index] = dataset.references[index]

@@ -337,16 +337,30 @@ class CaptionModel(nn.Module):
         return self.decoder(self.encoder(images), caption_inputs)
 
     @torch.no_grad()
-    def generate(self, images=None, features=None, max_len=30):
-        """Greedy decoding: take the most likely word at each step.
+    def generate(self, images=None, features=None, max_len=30, beam_size=1,
+                 length_penalty=0.0, contrast_features=None, contrast_weight=0.0):
+        """Greedy decoding by default: take the most likely word at each step.
 
         Pass `features` to reuse an encoder forward that has already been done.
         Decoding is batched, and each sequence stops at its own <eos>.
+
+        beam_size > 1 switches the transformer decoder to beam search, and
+        contrast_weight > 0 adds the image-contrastive score; both are described
+        in `_beam_search_transformer`. The defaults give plain greedy decoding.
         """
         if features is None:
             features = self.encoder(images)
         if isinstance(self.decoder, TransformerCaptionDecoder):
+            if beam_size > 1 or contrast_weight > 0:
+                return self._beam_search_transformer(
+                    features, max_len, beam_size, length_penalty,
+                    contrast_features, contrast_weight,
+                )
             return self._generate_transformer(features, max_len)
+        if beam_size > 1 or contrast_weight > 0:
+            raise NotImplementedError(
+                "Beam search is implemented for the transformer decoder only."
+            )
 
         state = self.decoder.initial_state(features)
         batch = features.size(0)
@@ -402,6 +416,140 @@ class CaptionModel(nn.Module):
             if bool(finished.all()):
                 break
         return sequences
+
+    def _beam_search_transformer(self, regions, max_len, beam_size, length_penalty=0.0,
+                                 contrast_features=None, contrast_weight=0.0):
+        """Beam search for the transformer decoder, batched over images.
+
+        Greedy decoding commits to the single most likely word at every step, so
+        one early choice ("this bird has" vs "a small bird") decides the whole
+        caption. Beam search keeps the `beam_size` best unfinished captions per
+        image instead. At each step every kept caption is extended by every word,
+        and the 2 * beam_size best extensions are read in order: one that ends
+        with <eos> becomes a finished caption, the others become the next
+        unfinished ones. An image stops once it has `beam_size` finished
+        captions; captions still unfinished after the last step are finished
+        as they are, exactly like greedy decoding cuts them.
+
+        The caption returned for each image has the best
+            (sum of its log-probabilities) / length ** length_penalty
+        where <eos> counts as one token. length_penalty 0 is the plain sum,
+        which favours short captions; 1 is the average log-probability per token.
+        With beam_size=1 the result is the greedy caption.
+
+        Image-contrastive score (contrast_weight = lambda > 0). Beam search on CUB
+        finds the most likely caption, and for many photos that is the same
+        template ("this bird has wings that are brown and has a white belly").
+        `contrast_features` are the regions of an uninformative image (e.g. the
+        mean regions of the training images: a generic bird). Every word is
+        then scored
+            log p(word | this photo) - lambda * log p(word | generic bird)
+        so words the decoder would write for any bird lose their advantage and
+        words that are likely for this photo in particular gain. This is the
+        idea behind contrastive decoding and classifier-free guidance.
+        """
+        batch = regions.size(0)
+        beams = beam_size
+        device = regions.device
+        # The position table has max_len rows and <sos> uses one of them.
+        steps = min(max_len, self.decoder.position.num_embeddings) - 1
+        negative_infinity = float("-inf")
+
+        def normalised(total, length):
+            return total / (max(length, 1) ** length_penalty)
+
+        contrast = None
+        if contrast_weight > 0:
+            if contrast_features is None:
+                raise ValueError("contrast_weight > 0 needs contrast_features.")
+            # One uninformative image, shared by every beam of every image.
+            contrast = contrast_features.reshape(1, -1, regions.size(-1)).to(device)
+            contrast = contrast.expand(batch * beams, -1, -1)
+
+        # Every image's regions once per beam: [B * K, regions, width].
+        memory = regions.repeat_interleave(beams, dim=0)
+        tokens = torch.full((batch * beams, 1), self.sos_id, dtype=torch.long, device=device)
+        # Only the first beam exists at the start. The others score -inf so the
+        # first step does not fill every beam with the same word.
+        scores = torch.full((batch, beams), negative_infinity, device=device)
+        scores[:, 0] = 0.0
+
+        finished = [[] for _ in range(batch)]   # per image: (normalised score, word ids)
+        done = [False] * batch
+
+        for _ in range(steps):
+            logits = self.decoder(memory, tokens)[:, -1]               # [B * K, V]
+            logits[:, self.banned_ids] = negative_infinity
+            log_probs = torch.log_softmax(logits, dim=-1)
+            if contrast is not None:
+                generic = self.decoder(contrast, tokens)[:, -1]
+                generic[:, self.banned_ids] = negative_infinity
+                log_probs = log_probs - contrast_weight * torch.log_softmax(generic, dim=-1)
+                # -inf - (-inf) is NaN: banned words stay impossible.
+                log_probs[:, self.banned_ids] = negative_infinity
+            vocabulary_size = log_probs.size(-1)
+            # Score of every (beam, next word) pair, flattened per image.
+            candidates = (scores.unsqueeze(-1) + log_probs.view(batch, beams, -1)).view(batch, -1)
+            top_scores, top_ids = candidates.topk(2 * beams, dim=-1)
+
+            top_scores = top_scores.tolist()
+            source_beams = (top_ids // vocabulary_size).tolist()
+            words = (top_ids % vocabulary_size).tolist()
+            prefixes = tokens.view(batch, beams, -1)[:, :, 1:].tolist()   # without <sos>
+
+            next_scores = torch.full((batch, beams), negative_infinity)
+            next_sources = torch.zeros((batch, beams), dtype=torch.long)
+            next_words = torch.full((batch, beams), self.eos_id, dtype=torch.long)
+            for image in range(batch):
+                if done[image]:
+                    continue
+                slot = 0
+                for rank in range(2 * beams):
+                    total = top_scores[image][rank]
+                    if total == negative_infinity:
+                        break
+                    beam, word = source_beams[image][rank], words[image][rank]
+                    if word == self.eos_id:
+                        # Only an <eos> among the top beam_size extensions may
+                        # finish a caption (the usual rule, e.g. Hugging Face).
+                        if rank < beams:
+                            caption = prefixes[image][beam]
+                            finished[image].append(
+                                (normalised(total, len(caption) + 1), caption)
+                            )
+                        continue
+                    next_scores[image, slot] = total
+                    next_sources[image, slot] = beam
+                    next_words[image, slot] = word
+                    slot += 1
+                    if slot == beams:
+                        break
+                if len(finished[image]) >= beams:
+                    done[image] = True
+            if all(done):
+                break
+
+            # Reorder the kept beams and append their new word.
+            rows = (torch.arange(batch).unsqueeze(1) * beams + next_sources).view(-1).to(device)
+            tokens = torch.cat([tokens[rows], next_words.view(-1, 1).to(device)], dim=1)
+            scores = next_scores.to(device)
+
+        # Captions that never produced <eos> are finished as they are.
+        prefixes = tokens.view(batch, beams, -1)[:, :, 1:].tolist()
+        last_scores = scores.tolist()
+        for image in range(batch):
+            if done[image]:
+                continue
+            for beam in range(beams):
+                if last_scores[image][beam] != negative_infinity:
+                    caption = prefixes[image][beam]
+                    finished[image].append(
+                        (normalised(last_scores[image][beam], len(caption)), caption)
+                    )
+        return [
+            max(hypotheses, key=lambda item: item[0])[1] if hypotheses else []
+            for hypotheses in finished
+        ]
 
 
 def create_caption_model(config, vocabulary):
